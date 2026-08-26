@@ -31,6 +31,10 @@ gcloud services enable \
     secretmanager.googleapis.com \
     firestore.googleapis.com
 
+# 2b. Ensure Firestore Database Exists
+echo -e "\n2b. Ensuring Firestore native database is initialized..."
+gcloud firestore databases create --location="${REGION}" --type=firestore-native --project="${PROJECT_ID}" 2>/dev/null || true
+
 # 3. Create Pub/Sub Topic
 echo -e "\n3. Creating Pub/Sub topic '${TOPIC_NAME}'..."
 gcloud pubsub topics create "${TOPIC_NAME}" --project="${PROJECT_ID}" || true
@@ -60,6 +64,11 @@ gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
 
 # 7. Build and Deploy Continuum to Cloud Run
 echo -e "\n7. Building and deploying Continuum backend container to Cloud Run..."
+ENV_VARS="CONTINUUM_MODE=live,GOOGLE_CLOUD_PROJECT=${PROJECT_ID},GMAIL_PUBSUB_TOPIC=projects/${PROJECT_ID}/topics/${TOPIC_NAME}"
+if [ -n "${GEMINI_API_KEY:-}" ]; then
+    ENV_VARS="${ENV_VARS},GEMINI_API_KEY=${GEMINI_API_KEY}"
+fi
+
 # Check if secret exists in Secret Manager
 if gcloud secrets describe "${SECRET_NAME}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
     echo "Found '${SECRET_NAME}' in Secret Manager. Injecting into Cloud Run..."
@@ -74,7 +83,7 @@ if gcloud secrets describe "${SECRET_NAME}" --project="${PROJECT_ID}" >/dev/null
         --region "${REGION}" \
         --no-allow-unauthenticated \
         --set-secrets="GOOGLE_OAUTH_TOKEN_JSON=${SECRET_NAME}:latest" \
-        --set-env-vars="CONTINUUM_MODE=live,GOOGLE_CLOUD_PROJECT=${PROJECT_ID},GMAIL_PUBSUB_TOPIC=projects/${PROJECT_ID}/topics/${TOPIC_NAME}" \
+        --set-env-vars="${ENV_VARS}" \
         --project="${PROJECT_ID}"
 else
     echo "[NOTE] Secret '${SECRET_NAME}' not yet created in Secret Manager."
@@ -84,7 +93,7 @@ else
         --platform managed \
         --region "${REGION}" \
         --no-allow-unauthenticated \
-        --set-env-vars="CONTINUUM_MODE=live,GOOGLE_CLOUD_PROJECT=${PROJECT_ID},GMAIL_PUBSUB_TOPIC=projects/${PROJECT_ID}/topics/${TOPIC_NAME}" \
+        --set-env-vars="${ENV_VARS}" \
         --project="${PROJECT_ID}"
 fi
 

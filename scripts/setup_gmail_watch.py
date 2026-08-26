@@ -3,9 +3,14 @@
 import os
 import sys
 import json
+
+# Ensure src is on sys.path
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
+
 from continuum.config import load_config
+from continuum.credentials import ProductionCredentialLoader
 from continuum.ingress.gmail.client import LiveGmailClient
-from continuum.storage.repository import DurableJsonStateRepository
+from continuum.storage.repository import FirestoreStateRepository, DurableJsonStateRepository
 from continuum.ingress.gmail.checkpoint import GmailHistoryCheckpointManager
 
 
@@ -15,15 +20,22 @@ def start_watch(topic_name: str | None = None):
     print("=" * 70)
 
     cfg = load_config()
-    target_topic = topic_name or cfg.pubsub_topic
+    target_topic = topic_name or cfg.pubsub_topic or "projects/continuum-506708/topics/continuum-gmail-topic"
 
-    if not os.path.exists(cfg.token_file) and not os.environ.get("GOOGLE_APPLICATION_CREDENTIALS"):
-        print(f"\n[ERROR] '{cfg.token_file}' not found!")
-        print("Please authenticate first by running:\n  python scripts/authenticate_google.py\n")
+    print("\nLoading credentials...")
+    loader = ProductionCredentialLoader(
+        token_file=cfg.token_file,
+        secret_name=os.environ.get("GOOGLE_OAUTH_TOKEN_SECRET_NAME", "continuum-oauth-token"),
+        service_account_file=cfg.service_account_file,
+    )
+    try:
+        creds = loader.load_credentials()
+    except Exception as e:
+        print(f"[ERROR] Could not load Google credentials: {e}")
+        print("Ensure 'token.json' exists or secret 'continuum-oauth-token' is accessible.")
         sys.exit(1)
 
-    print(f"\nAuthenticating with '{cfg.token_file}'...")
-    client = LiveGmailClient(token_file=cfg.token_file)
+    client = LiveGmailClient(credentials=creds)
     if not client.service:
         print("[ERROR] Failed to initialize Gmail API client.")
         sys.exit(1)
@@ -45,12 +57,20 @@ def start_watch(topic_name: str | None = None):
         print(f"  Initial History ID:  {history_id}")
         print(f"  Watch Expiration:    {expiration} (ms timestamp)")
 
-        # Establish baseline checkpoint in durable storage
-        storage_path = os.environ.get("CONTINUUM_STORAGE_FILE", "continuum_state.json")
-        repo = DurableJsonStateRepository(file_path=storage_path)
+        # Record baseline checkpoint in Firestore (or fallback to local JSON)
+        project_id = os.environ.get("GOOGLE_CLOUD_PROJECT", "continuum-506708")
+        try:
+            repo = FirestoreStateRepository(project_id=project_id)
+            backend_name = f"Google Cloud Firestore ({project_id})"
+        except Exception as fe:
+            print(f"[INFO] Firestore connection note: {fe}. Saving to local JSON store.")
+            repo = DurableJsonStateRepository()
+            backend_name = "local JSON state store"
+
         chk = GmailHistoryCheckpointManager(repo)
         chk.save_checkpoint(email_address, str(history_id), expiration)
-        print(f"\nBaseline checkpoint recorded in '{storage_path}'. Initial notifications will not trigger false changes.")
+        print(f"\nBaseline checkpoint recorded in {backend_name}.")
+        print("Initial notifications will establish baseline without triggering retroactive changes.")
         return response
     except Exception as e:
         print(f"\n[WATCH SETUP FAILED] {e}")
