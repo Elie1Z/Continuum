@@ -42,21 +42,24 @@ def authenticate_headless(
         sys.exit(1)
 
     print(f"\nLoading OAuth Client Secrets from '{credentials_file}'...")
-    from google_auth_oauthlib.flow import InstalledAppFlow
+    from google_auth_oauthlib.flow import Flow
 
-    flow = InstalledAppFlow.from_client_secrets_file(
+    # Disable PKCE code verifier and use deterministic state to avoid session mismatches
+    flow = Flow.from_client_secrets_file(
         credentials_file,
         scopes=REQUIRED_SCOPES,
         redirect_uri="http://localhost",
+        autogenerate_code_verifier=False,
     )
 
     auth_url, _ = flow.authorization_url(
         access_type="offline",
         prompt="consent",
+        state="continuum_auth",
     )
 
     print("\n" + "-" * 72)
-    print("STEP 1: OPEN THIS AUTHORIZATION URL IN YOUR BROWSER")
+    print("STEP 1: OPEN THIS BRAND NEW LINK IN YOUR BROWSER (Do not use old tabs)")
     print("-" * 72)
     print(f"\n{auth_url}\n")
     print("-" * 72)
@@ -64,7 +67,7 @@ def authenticate_headless(
     print("1. Sign in with your test Google account.")
     print("2. Click 'Advanced' -> 'Go to Continuum Agent (unsafe)' if prompted.")
     print("3. Click 'Continue' to grant Gmail (read-only) and Calendar (write) permissions.")
-    print("4. After clicking allow, your browser will redirect to a URL starting with:")
+    print("4. After clicking allow, your browser redirects to a URL starting with:")
     print("   http://localhost/?state=...&code=4/0Ab...")
     print("   (Even if the page says 'This site can't be reached', that is normal!)")
     print("5. Copy the ENTIRE URL from your browser's address bar.")
@@ -84,7 +87,7 @@ def authenticate_headless(
     if not redirect_response.startswith("http://") and not redirect_response.startswith("https://"):
         redirect_response = "http://" + redirect_response
 
-    # Extract the 'code' parameter to avoid CSRF state mismatch between browser sessions
+    # Extract code query parameter if present
     extracted_code = None
     try:
         parsed = urlparse(redirect_response)
