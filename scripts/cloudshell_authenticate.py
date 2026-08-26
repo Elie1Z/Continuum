@@ -9,6 +9,9 @@ import sys
 import json
 import logging
 
+# Allow http://localhost redirect callbacks in oauthlib
+os.environ["OAUTHLIB_INSECURE_TRANSPORT"] = "1"
+
 # Ensure src is on sys.path if needed
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
 
@@ -75,6 +78,10 @@ def authenticate_headless(
     if not redirect_response:
         print("[ERROR] No redirect URL provided. Authorization aborted.")
         sys.exit(1)
+
+    # Ensure http prefix if protocol was omitted by browser address bar
+    if not redirect_response.startswith("http://") and not redirect_response.startswith("https://"):
+        redirect_response = "http://" + redirect_response
 
     print("\nExchanging authorization code for refresh-capable tokens...")
     try:
