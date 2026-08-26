@@ -8,8 +8,15 @@ import os
 import sys
 import json
 import logging
-from google_auth_oauthlib.flow import InstalledAppFlow
-from continuum.credentials import REQUIRED_SCOPES
+
+# Ensure src is on sys.path if needed
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
+
+# Canonical Scopes
+REQUIRED_SCOPES = [
+    "https://www.googleapis.com/auth/gmail.readonly",
+    "https://www.googleapis.com/auth/calendar.events",
+]
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +38,8 @@ def authenticate_headless(
         sys.exit(1)
 
     print(f"\nLoading OAuth Client Secrets from '{credentials_file}'...")
+    from google_auth_oauthlib.flow import InstalledAppFlow
+
     flow = InstalledAppFlow.from_client_secrets_file(
         credentials_file,
         scopes=REQUIRED_SCOPES,
@@ -84,7 +93,6 @@ def authenticate_headless(
     try:
         with open(token_file, "w", encoding="utf-8") as f:
             f.write(token_json_str)
-        # Set file permissions to owner-only read/write
         try:
             os.chmod(token_file, 0o600)
         except Exception:
