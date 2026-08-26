@@ -1,0 +1,17 @@
+.git
+.venv
+__pycache__
+*.pyc
+*.pyd
+*.dll
+.pytest_cache
+tests
+docs
+scratch
+*.json.key
+credentials.json*
+token.json*
+service_account*.json
+.env*
+continuum_state*.json
+/data/

@@ -1,0 +1,31 @@
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyd
+*.dll
+.venv/
+env/
+venv/
+.pytest_cache/
+
+# Sensitive credentials and tokens (NEVER COMMIT)
+credentials.json
+token.json
+service_account.json
+*.json.key
+.env
+.env.local
+
+# Local state & databases
+*.db
+*.sqlite
+continuum_state.json
+/data/
+
+# OS and IDE files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+scratch/

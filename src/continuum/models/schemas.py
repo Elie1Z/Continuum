@@ -1,0 +1,112 @@
+"""Pydantic v2 core schemas and domain types for Continuum."""
+
+from datetime import datetime, timezone
+from typing import Any
+from pydantic import BaseModel, Field
+import uuid
+
+from continuum.models.state import IntentionStatus, AuthorityTier, EventType, ActionType
+
+
+class Requirement(BaseModel):
+    """Travel buffers and protection constraints bound to a commitment."""
+    id: str = Field(default_factory=lambda: f"req_{uuid.uuid4().hex[:8]}")
+    commitment_id: str
+    pre_buffer_minutes: int = 30
+    post_buffer_minutes: int = 30
+    protected_event_ids: list[str] = Field(default_factory=list)
+
+
+class Commitment(BaseModel):
+    """Persistent human intention / commitment."""
+    id: str = Field(default_factory=lambda: f"intent_{uuid.uuid4().hex[:8]}")
+    title: str
+    commitment_type: str = "MEDICAL_APPOINTMENT"
+    anchor_event_id: str
+    current_start: datetime
+    current_end: datetime
+    status: IntentionStatus = IntentionStatus.RECONCILED
+    is_hard_anchor: bool = True
+    entity_aliases: list[str] = Field(default_factory=list)
+    requirements: Requirement | None = None
+
+
+class ExtractedEventFact(BaseModel):
+    """Structured fact parsed from unstructured incoming message by Gemini."""
+    source_message_id: str
+    event_type: EventType
+    commitment_type: str = "MEDICAL_APPOINTMENT"
+    title: str | None = None
+    sender: str
+    anchor_reference: str  # e.g., "Dr. Smith", "Cardiology Exam"
+    old_start_time: datetime | None = None
+    new_start_time: datetime
+    new_end_time: datetime
+    is_definitive: bool = True
+    summary_rationale: str
+
+
+class CalendarEvent(BaseModel):
+    """Representation of a Google Calendar event."""
+    id: str
+    summary: str
+    start_time: datetime
+    end_time: datetime
+    is_solo_flexible: bool = False
+    attendees_count: int = 1
+    is_continuum_managed: bool = False
+    metadata: dict[str, str] = Field(default_factory=dict)
+
+
+class ConflictReport(BaseModel):
+    """Result of deterministic requirement and timeline conflict evaluation."""
+    has_conflict: bool
+    drift_detected: bool
+    pre_buffer_window: tuple[datetime, datetime]
+    post_buffer_window: tuple[datetime, datetime]
+    conflicting_event_ids: list[str] = Field(default_factory=list)
+    affected_solo_event_ids: list[str] = Field(default_factory=list)
+    reason: str
+
+
+class ActionPlan(BaseModel):
+    """Plan of atomic actions to reconcile the commitment."""
+    commitment_id: str
+    calendar_event_id: str
+    new_start: datetime
+    new_end: datetime
+    pre_buffer_window: tuple[datetime, datetime]
+    post_buffer_window: tuple[datetime, datetime]
+    affected_solo_event_ids: list[str] = Field(default_factory=list)
+    requires_external_email: bool = False
+    affects_protected_commitment: bool = False
+
+
+class PolicyDecision(BaseModel):
+    """Deterministic authority decision for an ActionPlan."""
+    tier: AuthorityTier
+    reason: str
+
+
+class VerificationResult(BaseModel):
+    """Result of closed-loop read-back verification against external API."""
+    verified: bool
+    target_start: datetime
+    target_end: datetime
+    observed_start: datetime | None = None
+    observed_end: datetime | None = None
+    error_message: str | None = None
+
+
+class AuditLedgerEntry(BaseModel):
+    """Immutable audit record persisted in storage."""
+    ledger_id: str = Field(default_factory=lambda: f"ledg_{uuid.uuid4().hex[:8]}")
+    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    intention_id: str
+    triggering_event: dict[str, Any]
+    extracted_fact: dict[str, Any] | None = None
+    policy_decision: dict[str, Any] | None = None
+    actions_attempted: list[dict[str, Any]] = Field(default_factory=list)
+    external_write_results: list[dict[str, Any]] = Field(default_factory=list)
+    verification_result: dict[str, Any] | None = None
+    final_intention_status: IntentionStatus

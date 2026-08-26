@@ -1,0 +1,195 @@
+"""Gmail Event Source: processes Pub/Sub notifications, queries history, and feeds the unified boundary."""
+
+import base64
+import json
+import logging
+from typing import Any
+from continuum.pipeline import ReconciliationPipeline
+from continuum.ingress.events import NormalizedEvent
+from continuum.ingress.gmail.client import GmailClientInterface
+from continuum.ingress.gmail.checkpoint import GmailHistoryCheckpointManager
+from continuum.ingress.gmail.mime import parse_gmail_message
+from continuum.storage.repository import compute_event_hash
+from continuum.telemetry import (
+    log_pubsub_received,
+    log_gmail_history_fetched,
+    log_gmail_message_fetched,
+    log_event_normalized,
+)
+
+logger = logging.getLogger(__name__)
+
+
+class GmailEventSource:
+    """Processes Google Cloud Pub/Sub Gmail push notifications and bridges them into Continuum."""
+
+    def __init__(
+        self,
+        pipeline: ReconciliationPipeline,
+        gmail_client: GmailClientInterface,
+        checkpoint_manager: GmailHistoryCheckpointManager | None = None,
+    ):
+        self.pipeline = pipeline
+        self.gmail_client = gmail_client
+        self.checkpoint_manager = checkpoint_manager or GmailHistoryCheckpointManager(pipeline.repository)
+
+    def handle_pubsub_push(self, pubsub_payload: dict[str, Any]) -> dict[str, Any]:
+        """Handle incoming Google Cloud Pub/Sub push notification."""
+        message_wrapper = pubsub_payload.get("message")
+        if not message_wrapper or not isinstance(message_wrapper, dict):
+            return {
+                "success": False,
+                "status": "INVALID_PUBSUB_PAYLOAD",
+                "error": "Missing 'message' field in Pub/Sub body",
+            }
+
+        pubsub_msg_id = message_wrapper.get("messageId", "")
+        raw_data = message_wrapper.get("data", "")
+
+        # 1. Idempotency Check on Pub/Sub Message ID
+        if pubsub_msg_id:
+            dedup_key = f"pubsub_{pubsub_msg_id}"
+            if self.pipeline.repository.is_event_processed(dedup_key):
+                return {
+                    "success": False,
+                    "status": "DUPLICATE_PUBSUB_IGNORED",
+                    "pubsub_message_id": pubsub_msg_id,
+                }
+
+        # 2. Base64 Decode Notification Data
+        try:
+            decoded_bytes = base64.b64decode(raw_data)
+            notification = json.loads(decoded_bytes.decode("utf-8"))
+        except Exception as e:
+            return {
+                "success": False,
+                "status": "INVALID_NOTIFICATION_DATA",
+                "error": f"Failed to decode Pub/Sub data: {str(e)}",
+            }
+
+        email_address = notification.get("emailAddress")
+        new_history_id = notification.get("historyId")
+
+        if not email_address or not new_history_id:
+            return {
+                "success": False,
+                "status": "INVALID_NOTIFICATION_SCHEMA",
+                "error": "Missing emailAddress or historyId in notification",
+            }
+
+        log_pubsub_received(pubsub_msg_id, email_address, str(new_history_id))
+
+        # 3. Checkpoint Evaluation
+        last_history_id = self.checkpoint_manager.get_last_history_id(email_address)
+
+        if not last_history_id:
+            # Baseline initialization: store initial checkpoint and do NOT trigger retroactive mutations
+            self.checkpoint_manager.save_checkpoint(email_address, str(new_history_id))
+            if pubsub_msg_id:
+                self.pipeline.repository.mark_event_processed(f"pubsub_{pubsub_msg_id}")
+            return {
+                "success": True,
+                "status": "BASELINE_INITIALIZED",
+                "email": email_address,
+                "history_id": str(new_history_id),
+            }
+
+        if int(new_history_id) <= int(last_history_id):
+            if pubsub_msg_id:
+                self.pipeline.repository.mark_event_processed(f"pubsub_{pubsub_msg_id}")
+            return {
+                "success": True,
+                "status": "NO_NEW_HISTORY",
+                "last_history_id": last_history_id,
+                "current_history_id": str(new_history_id),
+            }
+
+        # 4. Fetch Incremental History
+        try:
+            history_records = self.gmail_client.list_history(
+                start_history_id=last_history_id,
+                label_id="INBOX",
+            )
+            log_gmail_history_fetched(str(new_history_id), len(history_records))
+        except Exception as e:
+            err_str = str(e).lower()
+            if "404" in err_str or "expired" in err_str:
+                # History expired recovery path
+                recovery = self.checkpoint_manager.handle_expired_checkpoint(email_address, str(new_history_id))
+                if pubsub_msg_id:
+                    self.pipeline.repository.mark_event_processed(f"pubsub_{pubsub_msg_id}")
+                return {
+                    "success": False,
+                    "status": "HISTORY_EXPIRED_RESYNCHRONIZED",
+                    "recovery": recovery,
+                }
+            return {
+                "success": False,
+                "status": "GMAIL_API_FAILURE",
+                "error": f"Failed to list history: {str(e)}",
+            }
+
+        # 5. Process Discovered Messages
+        discovered_message_ids: list[str] = []
+        for record in history_records:
+            for added in record.get("messagesAdded", []):
+                msg = added.get("message", {})
+                mid = msg.get("id")
+                if mid and mid not in discovered_message_ids:
+                    discovered_message_ids.append(mid)
+
+        reconciliation_results: list[dict[str, Any]] = []
+
+        for msg_id in discovered_message_ids:
+            try:
+                msg_data = self.gmail_client.get_message(msg_id)
+                normalized_event = parse_gmail_message(msg_data)
+                log_gmail_message_fetched(msg_id, msg_data.get("threadId"), normalized_event.sender)
+                log_event_normalized(msg_id, "gmail")
+
+                # Lightweight filtering: check if email looks schedule-related
+                if not self._is_schedule_candidate(normalized_event):
+                    reconciliation_results.append({
+                        "message_id": msg_id,
+                        "status": "FILTERED_NON_SCHEDULE_EMAIL",
+                    })
+                    continue
+
+                # Ingest through the exact same Continuum pipeline boundary
+                res = self.pipeline.process_normalized_event(normalized_event)
+                reconciliation_results.append({
+                    "message_id": msg_id,
+                    "reconciliation": res,
+                })
+            except Exception as e:
+                logger.error(f"Error processing message {msg_id}: {e}")
+                reconciliation_results.append({
+                    "message_id": msg_id,
+                    "status": "MESSAGE_PROCESSING_ERROR",
+                    "error": str(e),
+                })
+
+        # 6. Advance Checkpoint & Mark Pub/Sub Processed
+        self.checkpoint_manager.advance_checkpoint(email_address, str(new_history_id))
+        if pubsub_msg_id:
+            self.pipeline.repository.mark_event_processed(f"pubsub_{pubsub_msg_id}")
+
+        return {
+            "success": True,
+            "status": "PROCESSED",
+            "email": email_address,
+            "previous_history_id": last_history_id,
+            "new_history_id": str(new_history_id),
+            "messages_found": len(discovered_message_ids),
+            "results": reconciliation_results,
+        }
+
+    def _is_schedule_candidate(self, event: NormalizedEvent) -> bool:
+        """Lightweight relevance check to avoid running LLM on promotional/spam emails."""
+        text = f"{event.subject} {event.body}".lower()
+        keywords = [
+            "appointment", "reschedule", "rescheduled", "meeting",
+            "moved", "dr.", "doctor", "clinic", "exam", "visit",
+            "schedule", "time", "pm", "am", "calendar"
+        ]
+        return any(kw in text for kw in keywords)
