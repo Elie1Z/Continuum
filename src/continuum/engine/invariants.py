@@ -17,17 +17,36 @@ class InvariantEngine:
     def match_commitment(self, fact: ExtractedEventFact, commitments: list[Commitment]) -> Commitment | None:
         """Find the active commitment corresponding to the extracted fact."""
         for c in commitments:
-            # Check ID match
+            # 1. Direct ID match
             if fact.source_message_id == c.id:
                 return c
-            # Check anchor reference in aliases or title
-            ref_lower = fact.anchor_reference.lower()
-            if ref_lower in c.title.lower():
+
+            ref_lower = (fact.anchor_reference or "").lower().strip()
+            title_lower = c.title.lower().strip()
+
+            # 2. Direct or reverse substring match
+            if ref_lower and (ref_lower in title_lower or title_lower in ref_lower):
                 return c
-            if any(ref_lower in alias.lower() for alias in c.entity_aliases):
+
+            # 3. Entity alias match
+            for alias in c.entity_aliases:
+                a_lower = alias.lower().strip()
+                if ref_lower and (ref_lower in a_lower or a_lower in ref_lower):
+                    return c
+
+            # 4. Fact title match
+            if fact.title:
+                fact_title_lower = fact.title.lower().strip()
+                if fact_title_lower in title_lower or title_lower in fact_title_lower:
+                    return c
+
+            # 5. Significant word overlap (e.g. "cardiology", "smith")
+            ref_words = {w for w in ref_lower.replace('-', ' ').split() if len(w) > 3}
+            title_words = {w for w in title_lower.replace('-', ' ').split() if len(w) > 3}
+            alias_words = {w for a in c.entity_aliases for w in a.lower().replace('-', ' ').split() if len(w) > 3}
+            if ref_words & (title_words | alias_words):
                 return c
-            if fact.title and fact.title.lower() in c.title.lower():
-                return c
+
         return None
 
     def calculate_travel_windows(self, fact: ExtractedEventFact, req: Requirement) -> tuple[tuple, tuple]:

@@ -88,7 +88,7 @@ def run_live_verification():
     # Check if a test event already exists
     existing_events = calendar_adapter.service.events().list(
         calendarId="primary",
-        q="Cardiology Follow-up",
+        q="Cardiology",
         maxResults=5,
     ).execute().get("items", [])
 
@@ -127,7 +127,8 @@ def run_live_verification():
     commitment_id = f"intent_{event_id}"
     commitment = Commitment(
         id=commitment_id,
-        title="Cardiology Follow-up",
+        title="Cardiology Follow-up - Dr. Smith",
+        entity_aliases=["Cardiology", "Cardiology Exam", "Dr. Smith", "Cardiology Follow-up"],
         anchor_event_id=event_id,
         current_start=initial_start,
         current_end=initial_end,
@@ -143,43 +144,51 @@ def run_live_verification():
         semantic_extractor=semantic_extractor,
     )
 
-    # 6. Await Incoming Real Email
+    # 6. Await or Discover Incoming Real Email
     print("\n" + "=" * 76)
-    print("4. AWAITING REAL APPOINTMENT UPDATE EMAIL")
+    print("4. CHECKING GMAIL INBOX FOR APPOINTMENT UPDATE EMAIL")
     print("=" * 76)
-    print(f"Please send an email to yourself: {user_email}")
-    print("You can send it from your phone, web Gmail, or another account.")
-    print("-" * 76)
-    print("RECOMMENDED SUBJECT & BODY:")
-    print("  Subject: Dr. Smith Cardiology Appointment Rescheduled")
-    print("  Body:    Notice: Dr. Smith's schedule has opened up early.")
-    print("           Your Cardiology Exam has been moved from 2:00 PM to 1:00 PM today.")
-    print("-" * 76)
-    print("Continuum is monitoring your Gmail inbox in real-time...")
 
     discovered_msg = None
-    known_msg_ids = set()
 
-    # Pre-populate known message IDs to only catch new incoming emails
+    # First check if the email you already sent is sitting in your inbox
     try:
-        initial_list = gmail_client.service.users().messages().list(userId="me", maxResults=10).execute()
-        known_msg_ids = {m["id"] for m in initial_list.get("messages", [])}
-    except Exception:
-        pass
+        recent_res = gmail_client.service.users().messages().list(
+            userId="me",
+            q="Cardiology OR 'Dr. Smith'",
+            maxResults=5,
+        ).execute()
+        for m in recent_res.get("messages", []):
+            msg_data = gmail_client.get_message(m["id"])
+            normalized = parse_gmail_message(msg_data)
+            body_lower = f"{normalized.subject} {normalized.body}".lower()
+            if "cardiology" in body_lower or "dr. smith" in body_lower:
+                discovered_msg = (m["id"], msg_data, normalized)
+                print(f"[FOUND RECENT EMAIL IN INBOX] Message ID: {m['id']}")
+                break
+    except Exception as e:
+        print(f"[NOTE] Inbox scan note: {e}")
 
-    poll_start = time.time()
-    while time.time() - poll_start < 300:  # 5 minutes timeout
-        try:
-            res = gmail_client.service.users().messages().list(
-                userId="me",
-                q="Cardiology OR Appointment OR 'Dr. Smith'",
-                maxResults=5,
-            ).execute()
+    # If not yet found, poll for a new email
+    if not discovered_msg:
+        print(f"Please send an email to yourself: {user_email}")
+        print("RECOMMENDED SUBJECT & BODY:")
+        print("  Subject: Dr. Smith Cardiology Appointment Rescheduled")
+        print("  Body:    Notice: Dr. Smith's schedule has opened up early.")
+        print("           Your Cardiology Exam has been moved from 2:00 PM to 1:00 PM today.")
+        print("Continuum is monitoring your Gmail inbox in real-time...")
 
-            for msg_meta in res.get("messages", []):
-                mid = msg_meta["id"]
-                if mid not in known_msg_ids:
-                    # Found new message!
+        poll_start = time.time()
+        while time.time() - poll_start < 300:  # 5 minutes timeout
+            try:
+                res = gmail_client.service.users().messages().list(
+                    userId="me",
+                    q="Cardiology OR Appointment OR 'Dr. Smith'",
+                    maxResults=5,
+                ).execute()
+
+                for msg_meta in res.get("messages", []):
+                    mid = msg_meta["id"]
                     msg_data = gmail_client.get_message(mid)
                     normalized = parse_gmail_message(msg_data)
                     body_lower = f"{normalized.subject} {normalized.body}".lower()
@@ -187,23 +196,22 @@ def run_live_verification():
                         discovered_msg = (mid, msg_data, normalized)
                         break
 
-            if discovered_msg:
-                break
-        except Exception as e:
-            print(f"  [Waiting...] {e}")
+                if discovered_msg:
+                    break
+            except Exception as e:
+                print(f"  [Waiting...] {e}")
 
-        sys.stdout.write(".")
-        sys.stdout.flush()
-        time.sleep(4)
+            sys.stdout.write(".")
+            sys.stdout.flush()
+            time.sleep(4)
+        print()
 
-    print()
     if not discovered_msg:
-        print("\n[TIMEOUT] No matching appointment update email was received in 5 minutes.")
-        print("You can re-run this script anytime once you send the email.")
+        print("\n[TIMEOUT] No matching appointment update email was received.")
         sys.exit(1)
 
     mid, msg_data, normalized_event = discovered_msg
-    print(f"\n[FOUND EMAIL] Message ID: {mid}")
+    print(f"\n[PROCESSING EMAIL] Message ID: {mid}")
     print(f"  - From:    {normalized_event.sender}")
     print(f"  - Subject: {normalized_event.subject}")
     print(f"  - Snippet: {normalized_event.body[:80]}...")
