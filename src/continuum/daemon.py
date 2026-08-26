@@ -133,7 +133,7 @@ class ContinuumAutonomousDaemon:
             if not current_history_id or int(current_history_id) <= int(last_history_id):
                 return  # No changes
 
-            logger.info(f"External change detected! History changed: {last_history_id} -> {current_history_id}")
+            logger.info(f"[TRIGGER: CONTINUOUS GMAIL-HISTORY POLLING] External change detected! History changed: {last_history_id} -> {current_history_id}")
 
             notification_data = {
                 "emailAddress": email,
@@ -155,7 +155,10 @@ class ContinuumAutonomousDaemon:
                 checkpoint_manager=self.checkpoint_manager,
             )
             result = source.handle_pubsub_push(pubsub_payload)
-            logger.info(f"Autonomous cycle reconciliation status: {result.get('status')}")
+            if result.get("success"):
+                logger.info(f"Autonomous cycle reconciliation status: {result.get('status')}")
+            else:
+                logger.warning(f"Autonomous cycle reconciliation status: {result.get('status')} (Success={result.get('success')})")
 
             for r in result.get("results", []):
                 mid = r.get("message_id")

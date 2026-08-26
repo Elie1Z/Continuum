@@ -1,4 +1,4 @@
-"""Semantic extraction layer using Gemini & Google GenAI SDK with timezone awareness."""
+"""Semantic extraction layer using Gemini & Google GenAI SDK with timezone awareness and strict live-mode enforcement."""
 
 import os
 import json
@@ -17,6 +17,12 @@ from continuum.temporal import (
     ensure_utc,
     TimezoneAmbiguityError,
 )
+from continuum.credentials import load_gemini_api_key, redact_secret
+
+
+class GeminiExtractionError(RuntimeError):
+    """Raised when live Gemini inference fails and silent mock fallback is forbidden."""
+    pass
 
 
 SYSTEM_PROMPT = """You are Continuum's Semantic Event Interpreter.
@@ -43,9 +49,9 @@ Respond ONLY with a valid JSON object matching this schema. Do not include markd
 class SemanticExtractor:
     """Extracts strongly-typed facts from raw text using Gemini or deterministic parser with timezone awareness."""
 
-    def __init__(self, api_key: str | None = None, model_name: str = "gemini-2.0-flash"):
-        self.api_key = api_key or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
-        self.model_name = model_name
+    def __init__(self, api_key: str | None = None, model_name: str | None = None):
+        self.api_key = api_key or load_gemini_api_key()
+        self.model_name = model_name or os.environ.get("CONTINUUM_GEMINI_MODEL", "gemini-2.5-flash")
         self.client = None
         if self.api_key and self.api_key.strip() and self.api_key != "your_gemini_api_key_here":
             try:
@@ -62,12 +68,21 @@ class SemanticExtractor:
         target_timezone: str | None = None,
         reconciliation_id: str | None = None,
     ) -> ExtractedEventFact:
-        """Extract structured fact from raw message payload, resolving contextual timezone."""
+        """Extract structured fact from raw message payload, enforcing strict live mode without mock fallback."""
         ref_dt = reference_date or datetime.now(timezone.utc)
         effective_tz = resolve_contextual_timezone(
             text=raw_message,
             commitment_tz=target_timezone,
         )
+
+        mode = os.environ.get("CONTINUUM_MODE", "test").lower()
+        is_live = (mode == "live")
+
+        if is_live and not self.client:
+            raise GeminiExtractionError(
+                "CONTINUUM_MODE=live requires active Gemini client with valid API key. "
+                "Refusing silent fallback to offline parser."
+            )
 
         # 1. Real Gemini Model Call (if client initialized)
         if self.client:
@@ -77,7 +92,14 @@ class SemanticExtractor:
                 f"Message ID: {message_id}\n\n"
                 f"Incoming Message:\n{raw_message}"
             )
-            for model_candidate in [self.model_name, "gemini-1.5-flash", "gemini-2.5-flash"]:
+            # Prioritized list of candidate models: configured model first, then standard alternatives
+            candidates = [self.model_name]
+            for m in ["gemini-2.5-flash", "gemini-1.5-flash", "gemini-2.0-flash"]:
+                if m not in candidates:
+                    candidates.append(m)
+
+            last_err = None
+            for model_candidate in candidates:
                 try:
                     response = self.client.models.generate_content(
                         model=model_candidate,
@@ -100,10 +122,18 @@ class SemanticExtractor:
                     fact.timezone = str(effective_tz)
                     fact.reconciliation_id = reconciliation_id
                     return fact
-                except Exception:
+                except Exception as e:
+                    last_err = e
                     continue
 
-        # 2. Generalized Deterministic Parser (Offline Test Runner)
+            # If in LIVE mode and all Gemini candidates failed, FAIL FAST!
+            if is_live:
+                raise GeminiExtractionError(
+                    f"Live Gemini extraction failed across candidate models {candidates}. "
+                    f"Last error: {last_err}. Silent fallback to hardcoded parser is forbidden in live mode."
+                )
+
+        # 2. Generalized Deterministic Parser (Offline Test Runner only)
         return self._generalized_offline_parse(
             raw_message=raw_message,
             message_id=message_id,
@@ -135,29 +165,24 @@ class SemanticExtractor:
         event_type = EventType.RESCHEDULE_CONFIRMED if is_definitive else EventType.RESCHEDULE_PROPOSED
 
         # Time extraction logic converted to UTC instant via wall_clock_to_utc
-        # Pattern A: "brought forward by one hour" or "brought forward by 1 hour"
         base_start = anchor_current_start or wall_clock_to_utc(ref_dt, 14, 0, tz=effective_tz)
         if "brought forward by one hour" in lower or "brought forward by 1 hour" in lower or "1 hour earlier" in lower:
             new_start = base_start - timedelta(hours=1)
             new_end = new_start + timedelta(hours=1)
             old_start = base_start
-        # Pattern B: "1:00 pm" or "1 pm" or "13:00"
         elif re.search(r"\b(1:00\s*pm|1\s*pm|13:00)\b", lower):
             new_start = wall_clock_to_utc(ref_dt, 13, 0, tz=effective_tz)
             new_end = wall_clock_to_utc(ref_dt, 14, 0, tz=effective_tz)
             old_start = wall_clock_to_utc(ref_dt, 14, 0, tz=effective_tz) if ("2" in lower or "14:00" in lower) else None
-        # Pattern C: "3:30 pm" or "3:30pm" or "15:30"
         elif re.search(r"\b(3:30\s*pm|15:30)\b", lower):
             new_start = wall_clock_to_utc(ref_dt, 15, 30, tz=effective_tz)
             new_end = wall_clock_to_utc(ref_dt, 16, 30, tz=effective_tz)
             old_start = wall_clock_to_utc(ref_dt, 14, 0, tz=effective_tz)
-        # Pattern D: "9:00 am" or "9 am" or "09:00" tomorrow
         elif re.search(r"\b(9:00\s*am|9\s*am|09:00)\b", lower):
             target_day = ref_dt + timedelta(days=1) if "tomorrow" in lower else ref_dt
             new_start = wall_clock_to_utc(target_day, 9, 0, tz=effective_tz)
             new_end = wall_clock_to_utc(target_day, 10, 0, tz=effective_tz)
             old_start = None
-        # Pattern E: "11:00 am" or "11 am" or "11:00"
         elif re.search(r"\b(11:00\s*am|11\s*am|11:00)\b", lower):
             new_start = wall_clock_to_utc(ref_dt, 11, 0, tz=effective_tz)
             new_end = wall_clock_to_utc(ref_dt, 12, 0, tz=effective_tz)

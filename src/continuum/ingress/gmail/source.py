@@ -13,6 +13,7 @@ from continuum.ingress.gmail.mime import parse_gmail_message
 from continuum.storage.repository import compute_event_hash
 from continuum.telemetry import (
     log_pubsub_received,
+    log_gmail_history_poll_detected,
     log_gmail_history_fetched,
     log_gmail_message_fetched,
     log_event_normalized,
@@ -105,7 +106,10 @@ class GmailEventSource:
                 "error": "Missing emailAddress or historyId in notification",
             }
 
-        log_pubsub_received(pubsub_msg_id, email_address, str(new_history_id), reconciliation_id=recon_id)
+        if pubsub_msg_id and not pubsub_msg_id.startswith("daemon_"):
+            log_pubsub_received(pubsub_msg_id, email_address, str(new_history_id), reconciliation_id=recon_id)
+        else:
+            log_gmail_history_poll_detected(email_address, str(new_history_id), reconciliation_id=recon_id)
         self.checkpoint_manager.record_notification_processed(email_address)
 
         # 3. Checkpoint Evaluation
@@ -225,11 +229,27 @@ class GmailEventSource:
         if pubsub_msg_id:
             self.pipeline.repository.mark_event_processed(f"pubsub_{pubsub_msg_id}")
 
+        # Evaluate overall batch success
+        batch_success = True
+        batch_status = "PROCESSED"
+        is_retryable = False
+
+        for r in reconciliation_results:
+            recon = r.get("reconciliation")
+            if recon and not recon.get("success"):
+                batch_success = False
+                batch_status = recon.get("status", "PROCESSING_FAILED")
+                if recon.get("is_retryable"):
+                    is_retryable = True
+            elif r.get("status") == "MESSAGE_PROCESSING_ERROR":
+                batch_success = False
+                batch_status = "PROCESSING_FAILED"
+
         return {
-            "success": True,
-            "status": "PROCESSED",
+            "success": batch_success,
+            "status": batch_status,
             "reconciliation_id": recon_id,
-            "is_retryable": False,
+            "is_retryable": is_retryable,
             "email": email_address,
             "previous_history_id": last_history_id,
             "new_history_id": str(new_history_id),

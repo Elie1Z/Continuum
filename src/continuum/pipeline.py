@@ -162,10 +162,12 @@ class ReconciliationPipeline:
             )
         except Exception as e:
             causal_trace.append(f"3. GEMINI FACT EXTRACTION FAILED: {str(e)}")
+            is_retryable = any(tok in str(e).lower() for tok in ["503", "429", "timeout", "unavailable", "deadline"])
             return {
                 "success": False,
-                "status": "EXTRACTION_FAILED",
+                "status": "FAILED_RETRYABLE" if is_retryable else "PROCESSING_FAILED",
                 "reconciliation_id": recon_id,
+                "is_retryable": is_retryable,
                 "error": str(e),
                 "causal_trace": causal_trace,
             }
@@ -240,6 +242,13 @@ class ReconciliationPipeline:
 
         # Step 6: Actuation (If Autonomous Allowed)
         if policy_decision.tier == AuthorityTier.AUTONOMOUS_ALLOWED:
+            # 7. DIRECT CALENDAR GET (BEFORE STATE)
+            before_event = self.calendar_adapter.get_event(matched_commitment.anchor_event_id)
+            before_start_str = before_event.start_time.strftime('%H:%M') if before_event else 'None'
+            before_end_str = before_event.end_time.strftime('%H:%M') if before_event else 'None'
+            causal_trace.append(f"7. DIRECT CALENDAR GET (BEFORE): Start={before_start_str}, End={before_end_str} UTC")
+
+            # 8. DIRECT CALENDAR PATCH (ACTION)
             write_ok = self.calendar_adapter.update_event_time(
                 event_id=matched_commitment.anchor_event_id,
                 new_start=action_plan.new_start,
@@ -259,39 +268,35 @@ class ReconciliationPipeline:
 
             if write_ok:
                 causal_trace.append(
-                    f"7. GOOGLE CALENDAR UPDATED: Patched event {matched_commitment.anchor_event_id} to "
-                    f"{action_plan.new_start.strftime('%H:%M')}-{action_plan.new_end.strftime('%H:%M')}"
+                    f"8. DIRECT CALENDAR PATCH (ACTION): Patched event {matched_commitment.anchor_event_id} from "
+                    f"{before_start_str}-{before_end_str} to "
+                    f"{action_plan.new_start.strftime('%H:%M')}-{action_plan.new_end.strftime('%H:%M')} UTC"
                 )
 
-                # Step 7: Closed-Loop Read-Back Verification
+                # Step 7: Closed-Loop Read-Back Verification (Separate Direct GET)
                 verification_result = self.verifier.verify_calendar_state(
                     event_id=matched_commitment.anchor_event_id,
                     expected_start=action_plan.new_start,
                     expected_end=action_plan.new_end,
                 )
-                observed_str = (
-                    f"{verification_result.observed_start.strftime('%H:%M')}-{verification_result.observed_end.strftime('%H:%M')}"
-                    if verification_result.observed_start and verification_result.observed_end
-                    else None
-                )
+                obs_start_str = verification_result.observed_start.strftime('%H:%M') if verification_result.observed_start else 'None'
+                obs_end_str = verification_result.observed_end.strftime('%H:%M') if verification_result.observed_end else 'None'
                 log_calendar_read_back(
                     commitment_id=matched_commitment.id,
                     event_id=matched_commitment.anchor_event_id,
                     verified=verification_result.verified,
-                    observed_start=observed_str,
+                    observed_start=f"{obs_start_str}-{obs_end_str}",
                     reconciliation_id=recon_id,
                 )
                 causal_trace.append(
-                    f"8. GOOGLE CALENDAR READ BACK: Observed "
-                    f"{verification_result.observed_start.strftime('%H:%M') if verification_result.observed_start else 'None'}-"
-                    f"{verification_result.observed_end.strftime('%H:%M') if verification_result.observed_end else 'None'}"
+                    f"9. SEPARATE DIRECT CALENDAR GET (AFTER): Observed Start={obs_start_str}, End={obs_end_str} UTC"
                 )
+                causal_trace.append(f"10. VERIFIER COMPARISON: Target == Observed: {verification_result.verified}")
 
                 if verification_result.verified:
-                    causal_trace.append("9. READ-BACK COMPARISON: Target state equals actual calendar state.")
-                    causal_trace.append("10. VERIFIED: Read-back verified against calendar.")
+                    causal_trace.append("11. VERIFICATION PASSED: Confirmed by independent Calendar GET.")
                     final_status = IntentionStatus.RESOLVED
-                    causal_trace.append("11. RECONCILIATION RESOLVED: Commitment state updated.")
+                    causal_trace.append("12. RECONCILIATION RESOLVED: Commitment state updated.")
 
                     # Update persisted commitment state
                     matched_commitment.current_start = action_plan.new_start
@@ -299,10 +304,10 @@ class ReconciliationPipeline:
                     matched_commitment.status = final_status
                     self.repository.save_commitment(matched_commitment)
                 else:
-                    causal_trace.append(f"9. VERIFICATION FAILED: {verification_result.error_message}")
+                    causal_trace.append(f"11. VERIFICATION FAILED: {verification_result.error_message}")
                     final_status = IntentionStatus.PENDING_RECONCILIATION
             else:
-                causal_trace.append("7. GOOGLE CALENDAR WRITE FAILED: Actuator could not write to API.")
+                causal_trace.append("8. GOOGLE CALENDAR WRITE FAILED: Actuator could not write to API.")
                 final_status = IntentionStatus.PENDING_RECONCILIATION
         else:
             # Human Escalation Path: Do nothing + ask

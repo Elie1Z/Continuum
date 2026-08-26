@@ -12,6 +12,18 @@ class StructuredTelemetry:
     """Emits JSON-structured event logs with correlation identifiers for cloud observability."""
 
     @staticmethod
+    def _sanitize(val: Any) -> Any:
+        if isinstance(val, dict):
+            return {k: ("***REDACTED***" if any(s in k.lower() for s in ["key", "secret", "token", "auth", "password"]) else StructuredTelemetry._sanitize(v)) for k, v in val.items()}
+        elif isinstance(val, list):
+            return [StructuredTelemetry._sanitize(v) for v in val]
+        elif isinstance(val, str):
+            if val.startswith("AIzaSy") or val.startswith("AQ.") or "Bearer " in val:
+                return "***REDACTED***"
+            return val
+        return val
+
+    @staticmethod
     def emit(
         stage: str,
         correlation_ids: dict[str, Any] | None = None,
@@ -21,11 +33,23 @@ class StructuredTelemetry:
         payload = {
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "telemetry_stage": stage,
-            "correlation_ids": {k: v for k, v in (correlation_ids or {}).items() if v is not None},
-            "details": details or {},
+            "correlation_ids": StructuredTelemetry._sanitize({k: v for k, v in (correlation_ids or {}).items() if v is not None}),
+            "details": StructuredTelemetry._sanitize(details or {}),
         }
         log_line = json.dumps(payload)
         logger.log(level, log_line)
+
+
+def log_gmail_history_poll_detected(email: str, history_id: str, reconciliation_id: str | None = None):
+    StructuredTelemetry.emit(
+        stage="GMAIL_HISTORY_POLL_DETECTED",
+        correlation_ids={
+            "reconciliation_id": reconciliation_id,
+            "email": email,
+            "history_id": history_id,
+            "trigger_mode": "continuous_history_polling",
+        },
+    )
 
 
 # Convenient helper functions for standard causal chain stages with reconciliation_id tracing
@@ -37,6 +61,7 @@ def log_pubsub_received(pubsub_msg_id: str, email: str, history_id: str, reconci
             "pubsub_message_id": pubsub_msg_id,
             "email": email,
             "history_id": history_id,
+            "trigger_mode": "cloud_pubsub_push",
         },
     )
 

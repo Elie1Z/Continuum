@@ -162,3 +162,36 @@ class ProductionCredentialLoader:
                 f"Credentials lack required calendar write scope! Granted: {granted}. "
                 f"Requires one of: {list(VALID_CALENDAR_WRITE_SCOPES)}"
             )
+
+
+def redact_secret(secret_val: str | None) -> str:
+    """Redact secret strings to prevent accidental leakage in logs and terminals."""
+    if not secret_val:
+        return "***EMPTY***"
+    s = str(secret_val).strip()
+    if len(s) <= 8:
+        return "***REDACTED***"
+    return f"{s[:6]}...{s[-4:]}"
+
+
+def load_gemini_api_key(project_id: str | None = None) -> str | None:
+    """Securely resolve Gemini API key from environment or Google Secret Manager without printing."""
+    # 1. Environment variable
+    key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+    if key and key.strip() and key.strip() != "your_gemini_api_key_here":
+        return key.strip()
+
+    # 2. Google Secret Manager
+    proj = project_id or os.environ.get("GOOGLE_CLOUD_PROJECT") or "continuum-506708"
+    secret_name = f"projects/{proj}/secrets/continuum-gemini-api-key/versions/latest"
+    try:
+        from google.cloud import secretmanager
+        client = secretmanager.SecretManagerServiceClient()
+        response = client.access_secret_version(request={"name": secret_name})
+        secret_val = response.payload.data.decode("UTF-8").strip()
+        logger.info("Successfully loaded Gemini API key from Google Secret Manager.")
+        return secret_val
+    except Exception as e:
+        logger.debug(f"Could not load Gemini API key from Secret Manager: {e}")
+        return None
+
