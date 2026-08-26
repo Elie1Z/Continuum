@@ -8,6 +8,7 @@ import os
 import sys
 import json
 import logging
+from urllib.parse import urlparse, parse_qs
 
 # Allow http://localhost redirect callbacks in oauthlib
 os.environ["OAUTHLIB_INSECURE_TRANSPORT"] = "1"
@@ -83,9 +84,22 @@ def authenticate_headless(
     if not redirect_response.startswith("http://") and not redirect_response.startswith("https://"):
         redirect_response = "http://" + redirect_response
 
+    # Extract the 'code' parameter to avoid CSRF state mismatch between browser sessions
+    extracted_code = None
+    try:
+        parsed = urlparse(redirect_response)
+        qs = parse_qs(parsed.query)
+        if "code" in qs and qs["code"]:
+            extracted_code = qs["code"][0]
+    except Exception:
+        pass
+
     print("\nExchanging authorization code for refresh-capable tokens...")
     try:
-        flow.fetch_token(authorization_response=redirect_response)
+        if extracted_code:
+            flow.fetch_token(code=extracted_code)
+        else:
+            flow.fetch_token(authorization_response=redirect_response)
         creds = flow.credentials
     except Exception as e:
         print(f"[ERROR] Token exchange failed: {e}")
