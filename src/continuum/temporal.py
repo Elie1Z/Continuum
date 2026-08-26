@@ -2,7 +2,7 @@
 
 import os
 import re
-from datetime import datetime, time, timezone, timedelta
+from datetime import datetime, date, time, timezone, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -125,7 +125,7 @@ def resolve_contextual_timezone(
 
 
 def wall_clock_to_utc(
-    wall_date: datetime.date | datetime,
+    wall_date: date | datetime,
     wall_hour: int,
     wall_minute: int = 0,
     wall_second: int = 0,
