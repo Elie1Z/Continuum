@@ -212,28 +212,80 @@ class GoogleCalendarAPIAdapter(CalendarAdapter):
         pre_window: tuple[datetime, datetime],
         post_window: tuple[datetime, datetime],
     ) -> list[str]:
-        # Live Google Calendar buffer creation if connected
+        """Idempotently update existing travel buffers or insert if none exist, cleaning duplicates."""
         if not self.service:
             return []
-        created_ids = []
+        result_ids = []
         try:
-            pre_body = {
-                "summary": "[Continuum] Travel to Appointment",
-                "start": {"dateTime": pre_window[0].isoformat()},
-                "end": {"dateTime": pre_window[1].isoformat()},
-                "extendedProperties": {"private": {"continuum_managed": "true", "commitment_id": commitment_id}}
-            }
-            pre_ev = self.service.events().insert(calendarId=self.calendar_id, body=pre_body).execute()
-            created_ids.append(pre_ev["id"])
+            # Query existing Continuum travel buffers
+            all_items = self.service.events().list(
+                calendarId=self.calendar_id,
+                q="[Continuum] Travel",
+                maxResults=20,
+            ).execute().get("items", [])
 
-            post_body = {
-                "summary": "[Continuum] Travel from Appointment",
-                "start": {"dateTime": post_window[0].isoformat()},
-                "end": {"dateTime": post_window[1].isoformat()},
-                "extendedProperties": {"private": {"continuum_managed": "true", "commitment_id": commitment_id}}
-            }
-            post_ev = self.service.events().insert(calendarId=self.calendar_id, body=post_body).execute()
-            created_ids.append(post_ev["id"])
+            existing_pre = [it for it in all_items if "to Appointment" in it.get("summary", "")]
+            existing_post = [it for it in all_items if "from Appointment" in it.get("summary", "")]
+
+            # Update or create pre-buffer
+            if existing_pre:
+                pre_id = existing_pre[0]["id"]
+                self.service.events().patch(
+                    calendarId=self.calendar_id,
+                    eventId=pre_id,
+                    body={
+                        "summary": "[Continuum] Travel to Appointment",
+                        "start": {"dateTime": pre_window[0].isoformat()},
+                        "end": {"dateTime": pre_window[1].isoformat()},
+                    },
+                ).execute()
+                result_ids.append(pre_id)
+                # Clean up any duplicate pre-buffers
+                for extra in existing_pre[1:]:
+                    try:
+                        self.service.events().delete(calendarId=self.calendar_id, eventId=extra["id"]).execute()
+                    except Exception:
+                        pass
+            else:
+                pre_body = {
+                    "summary": "[Continuum] Travel to Appointment",
+                    "start": {"dateTime": pre_window[0].isoformat()},
+                    "end": {"dateTime": pre_window[1].isoformat()},
+                    "extendedProperties": {"private": {"continuum_managed": "true", "commitment_id": commitment_id}}
+                }
+                pre_ev = self.service.events().insert(calendarId=self.calendar_id, body=pre_body).execute()
+                result_ids.append(pre_ev["id"])
+
+            # Update or create post-buffer
+            if existing_post:
+                post_id = existing_post[0]["id"]
+                self.service.events().patch(
+                    calendarId=self.calendar_id,
+                    eventId=post_id,
+                    body={
+                        "summary": "[Continuum] Travel from Appointment",
+                        "start": {"dateTime": post_window[0].isoformat()},
+                        "end": {"dateTime": post_window[1].isoformat()},
+                    },
+                ).execute()
+                result_ids.append(post_id)
+                # Clean up any duplicate post-buffers
+                for extra in existing_post[1:]:
+                    try:
+                        self.service.events().delete(calendarId=self.calendar_id, eventId=extra["id"]).execute()
+                    except Exception:
+                        pass
+            else:
+                post_body = {
+                    "summary": "[Continuum] Travel from Appointment",
+                    "start": {"dateTime": post_window[0].isoformat()},
+                    "end": {"dateTime": post_window[1].isoformat()},
+                    "extendedProperties": {"private": {"continuum_managed": "true", "commitment_id": commitment_id}}
+                }
+                post_ev = self.service.events().insert(calendarId=self.calendar_id, body=post_body).execute()
+                result_ids.append(post_ev["id"])
+
         except Exception as e:
-            logger.warning(f"Failed to create travel buffers in live Google Calendar: {e}")
-        return created_ids
+            logger.warning(f"Failed to create or update travel buffers in live Google Calendar: {e}")
+
+        return result_ids
