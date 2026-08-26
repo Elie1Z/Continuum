@@ -78,33 +78,47 @@ def run_live_verification():
     print(f"  - Authenticated Gmail Mailbox:     {user_email}")
     print(f"  - Authenticated Google Calendar:   primary ({user_email})")
 
-    # 4. Set up Baseline Real Google Calendar Event
+    # 4. Set up Baseline Real Google Calendar Event (at 14:00 - 15:00 today)
     print("\n3. Setting up baseline commitment on REAL Google Calendar...")
     now_utc = datetime.now(timezone.utc)
-    # Schedule initial event today at 14:00 UTC (or next hour)
-    initial_start = (now_utc + timedelta(hours=3)).replace(minute=0, second=0, microsecond=0)
-    initial_end = initial_start + timedelta(hours=1)
+    today = now_utc.date()
+    initial_start = datetime(today.year, today.month, today.day, 14, 0, tzinfo=timezone.utc)
+    initial_end = datetime(today.year, today.month, today.day, 15, 0, tzinfo=timezone.utc)
 
-    event_body = {
-        "summary": "Cardiology Follow-up - Dr. Smith",
-        "description": "Continuum Managed Appointment (Initial State)",
-        "start": {"dateTime": initial_start.isoformat()},
-        "end": {"dateTime": initial_end.isoformat()},
-    }
-
-    created_event = calendar_adapter.service.events().insert(
+    # Check if a test event already exists
+    existing_events = calendar_adapter.service.events().list(
         calendarId="primary",
-        body=event_body,
-    ).execute()
+        q="Cardiology Follow-up",
+        maxResults=5,
+    ).execute().get("items", [])
 
-    event_id = created_event["id"]
-    event_html_link = created_event.get("htmlLink", "")
-    print(f"[SUCCESS] Real Google Calendar event created!")
-    print(f"  - Event ID:       {event_id}")
-    print(f"  - Summary:        Cardiology Follow-up - Dr. Smith")
-    print(f"  - Initial Window: {initial_start.strftime('%Y-%m-%d %H:%M UTC')} to {initial_end.strftime('%H:%M UTC')}")
-    if event_html_link:
-        print(f"  - Calendar Link:  {event_html_link}")
+    if existing_events:
+        event_id = existing_events[0]["id"]
+        # Reset to 14:00
+        calendar_adapter.service.events().patch(
+            calendarId="primary",
+            eventId=event_id,
+            body={
+                "summary": "Cardiology Follow-up - Dr. Smith",
+                "start": {"dateTime": initial_start.isoformat()},
+                "end": {"dateTime": initial_end.isoformat()},
+            },
+        ).execute()
+        print(f"[REUSING EVENT] Found existing Google Calendar event: {event_id}")
+        print(f"  - Reset window to: {initial_start.strftime('%Y-%m-%d %H:%M UTC')} to {initial_end.strftime('%H:%M UTC')}")
+    else:
+        event_body = {
+            "summary": "Cardiology Follow-up - Dr. Smith",
+            "description": "Continuum Managed Appointment (Initial State)",
+            "start": {"dateTime": initial_start.isoformat()},
+            "end": {"dateTime": initial_end.isoformat()},
+        }
+        created_event = calendar_adapter.service.events().insert(
+            calendarId="primary",
+            body=event_body,
+        ).execute()
+        event_id = created_event["id"]
+        print(f"[CREATED EVENT] Real Google Calendar event created: {event_id}")
 
     # 5. Initialize Repository & Pipeline
     state_file = "live_continuum_state.json"
@@ -117,7 +131,7 @@ def run_live_verification():
         anchor_event_id=event_id,
         current_start=initial_start,
         current_end=initial_end,
-        status=IntentionStatus.ACTIVE,
+        status=IntentionStatus.RECONCILED,
     )
     repo.save_commitment(commitment)
     repo.save_requirement(Requirement(commitment_id=commitment_id, pre_buffer_minutes=30, post_buffer_minutes=30))
@@ -146,7 +160,7 @@ def run_live_verification():
     discovered_msg = None
     known_msg_ids = set()
 
-    # Pre-populate known message IDs to only catch new emails
+    # Pre-populate known message IDs to only catch new incoming emails
     try:
         initial_list = gmail_client.service.users().messages().list(userId="me", maxResults=10).execute()
         known_msg_ids = {m["id"] for m in initial_list.get("messages", [])}
