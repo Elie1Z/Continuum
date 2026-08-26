@@ -155,7 +155,25 @@ class ContinuumAutonomousDaemon:
                 checkpoint_manager=self.checkpoint_manager,
             )
             result = source.handle_pubsub_push(pubsub_payload)
-            logger.info(f"Autonomous cycle reconciliation result: {result.get('status')}")
+            logger.info(f"Autonomous cycle reconciliation status: {result.get('status')}")
+
+            for r in result.get("results", []):
+                mid = r.get("message_id")
+                recon = r.get("reconciliation")
+                if recon:
+                    logger.info(f"\n[RECONCILIATION RESULT FOR MESSAGE {mid}]")
+                    logger.info(f"  Success: {recon.get('success')}")
+                    logger.info(f"  Final Status: {recon.get('status')}")
+                    logger.info(f"  Audit Ledger ID: {recon.get('audit_ledger_id')}")
+                    logger.info("  Causal Trace:")
+                    for trace_line in recon.get("causal_trace", []):
+                        logger.info(f"    {trace_line}")
+                    if recon.get("success") and recon.get("status") == "RESOLVED":
+                        logger.info("\n" + "*" * 70)
+                        logger.info("PHASE 3 LIVE VERIFIED: UNATTENDED RECONCILIATION COMPLETE!")
+                        logger.info("*" * 70 + "\n")
+                elif r.get("status"):
+                    logger.info(f"  Message {mid}: {r.get('status')}")
 
         except Exception as e:
             err_str = str(e).lower()

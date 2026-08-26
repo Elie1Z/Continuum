@@ -71,37 +71,37 @@ class SemanticExtractor:
 
         # 1. Real Gemini Model Call (if client initialized)
         if self.client:
-            try:
-                prompt = (
-                    f"Reference date context: {ref_dt.strftime('%Y-%m-%d')}\n"
-                    f"Contextual Timezone: {effective_tz}\n"
-                    f"Message ID: {message_id}\n\n"
-                    f"Incoming Message:\n{raw_message}"
-                )
-                response = self.client.models.generate_content(
-                    model=self.model_name,
-                    contents=prompt,
-                    config=types.GenerateContentConfig(
-                        system_instruction=SYSTEM_PROMPT,
-                        temperature=0.0,
-                        response_mime_type="application/json",
-                    ),
-                )
-                response_text = response.text.strip()
-                parsed_json = json.loads(response_text)
+            prompt = (
+                f"Reference date context: {ref_dt.strftime('%Y-%m-%d')}\n"
+                f"Contextual Timezone: {effective_tz}\n"
+                f"Message ID: {message_id}\n\n"
+                f"Incoming Message:\n{raw_message}"
+            )
+            for model_candidate in [self.model_name, "gemini-1.5-flash", "gemini-2.5-flash"]:
+                try:
+                    response = self.client.models.generate_content(
+                        model=model_candidate,
+                        contents=prompt,
+                        config=types.GenerateContentConfig(
+                            system_instruction=SYSTEM_PROMPT,
+                            temperature=0.0,
+                            response_mime_type="application/json",
+                        ),
+                    )
+                    response_text = response.text.strip()
+                    parsed_json = json.loads(response_text)
 
-                # Ensure timestamps are parsed and normalized to UTC aware datetime
-                fact = ExtractedEventFact.model_validate(parsed_json)
-                fact.new_start_time = ensure_utc(fact.new_start_time, default_tz=effective_tz)
-                fact.new_end_time = ensure_utc(fact.new_end_time, default_tz=effective_tz)
-                if fact.old_start_time:
-                    fact.old_start_time = ensure_utc(fact.old_start_time, default_tz=effective_tz)
-                fact.timezone = str(effective_tz)
-                fact.reconciliation_id = reconciliation_id
-                return fact
-            except Exception:
-                # Fallback to deterministic parser on API error or offline testing
-                pass
+                    # Ensure timestamps are parsed and normalized to UTC aware datetime
+                    fact = ExtractedEventFact.model_validate(parsed_json)
+                    fact.new_start_time = ensure_utc(fact.new_start_time, default_tz=effective_tz)
+                    fact.new_end_time = ensure_utc(fact.new_end_time, default_tz=effective_tz)
+                    if fact.old_start_time:
+                        fact.old_start_time = ensure_utc(fact.old_start_time, default_tz=effective_tz)
+                    fact.timezone = str(effective_tz)
+                    fact.reconciliation_id = reconciliation_id
+                    return fact
+                except Exception:
+                    continue
 
         # 2. Generalized Deterministic Parser (Offline Test Runner)
         return self._generalized_offline_parse(
