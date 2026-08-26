@@ -53,11 +53,22 @@ class SemanticExtractor:
         self.api_key = api_key or load_gemini_api_key()
         self.model_name = model_name or os.environ.get("CONTINUUM_GEMINI_MODEL", "gemini-2.5-flash")
         self.client = None
+
+        # Method 1: Google AI Studio Client (via API Key)
         if self.api_key and self.api_key.strip() and self.api_key != "your_gemini_api_key_here":
             try:
                 self.client = genai.Client(api_key=self.api_key.strip())
             except Exception:
                 self.client = None
+
+        # Method 2: Vertex AI Client (via Google Cloud Project & ADC in Cloud Shell / Cloud Run)
+        if not self.client:
+            gcp_proj = os.environ.get("GOOGLE_CLOUD_PROJECT") or "continuum-506708"
+            gcp_region = os.environ.get("GOOGLE_CLOUD_REGION", "us-central1")
+            try:
+                self.client = genai.Client(vertexai=True, project=gcp_proj, location=gcp_region)
+            except Exception:
+                pass
 
     def extract_fact(
         self,
