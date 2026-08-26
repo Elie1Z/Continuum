@@ -70,20 +70,7 @@ def build_app(config: ContinuumConfig | None = None) -> FastAPI:
         checkpoint_manager=checkpoint_mgr,
     )
 
-    app = create_app(pipeline=pipeline, gmail_event_source=gmail_source)
-
-    @app.get("/health")
-    def health():
-        return {
-            "status": "healthy",
-            "mode": cfg.mode,
-            "port": cfg.port,
-            "calendar_id": cfg.calendar_id,
-            "pubsub_topic": cfg.pubsub_topic,
-            "repository_type": repo.__class__.__name__,
-            "live_adapters_connected": cfg.mode == "live",
-        }
-
+    app = create_app(pipeline=pipeline, gmail_event_source=gmail_source, config=cfg)
     return app
 
 

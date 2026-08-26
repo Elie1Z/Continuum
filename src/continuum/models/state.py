@@ -8,6 +8,7 @@ class IntentionStatus(str, Enum):
     RECONCILED = "RECONCILED"  # State A: Current reality satisfies user's intention & requirements
     DRIFT_DETECTED = "DRIFT_DETECTED"  # State B: External change detected, evaluation in progress
     PENDING_RECONCILIATION = "PENDING_RECONCILIATION"  # State C: Conflict detected, awaiting external resolution
+    ESCALATION_REQUIRED = "ESCALATION_REQUIRED"  # State D: Ambiguous or protected conflict awaiting human approval
     RESOLVED = "RESOLVED"  # Reconciled after multi-turn loop resolution
 
 
@@ -15,6 +16,34 @@ class AuthorityTier(str, Enum):
     """Deterministic authority permissions."""
     AUTONOMOUS_ALLOWED = "AUTONOMOUS_ACTION_ALLOWED"  # Safe, solo flexible blocks & buffer shifts
     APPROVAL_REQUIRED = "APPROVAL_REQUIRED"  # Multi-attendee conflict, external emails, hard boundary
+
+
+class ActionClass(str, Enum):
+    """Protected action classes defining autonomous authority boundaries."""
+    AUTO_ALLOWED = "AUTO_ALLOWED"  # Autonomous mutation permitted
+    APPROVAL_REQUIRED = "APPROVAL_REQUIRED"  # Must escalate to human approval
+    FORBIDDEN = "FORBIDDEN"  # Strictly prohibited mutation
+
+
+class EscalationReason(str, Enum):
+    """Specific cause for escalating to human decision."""
+    NON_DEFINITIVE = "NON_DEFINITIVE"
+    MULTI_PARTY_CONFLICT = "MULTI_PARTY_CONFLICT"
+    PROTECTED_EVENT = "PROTECTED_EVENT"
+    SIGNIFICANT_OVERLAP = "SIGNIFICANT_OVERLAP"
+    AMBIGUOUS_EVIDENCE = "AMBIGUOUS_EVIDENCE"
+    TIMEZONE_AMBIGUOUS = "TIMEZONE_AMBIGUOUS"
+    FORBIDDEN_ACTION = "FORBIDDEN_ACTION"
+    LOW_CONFIDENCE = "LOW_CONFIDENCE"
+
+
+class LeaseStatus(str, Enum):
+    """Distributed lock lease state for concurrent workers."""
+    CLAIMED = "CLAIMED"
+    PROCESSING = "PROCESSING"
+    RESOLVED = "RESOLVED"
+    FAILED = "FAILED"
+    EXPIRED = "EXPIRED"
 
 
 class EventType(str, Enum):

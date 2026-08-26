@@ -27,8 +27,11 @@ class ContinuumConfig(BaseModel):
     pubsub_topic: str = Field(
         default_factory=lambda: os.environ.get(
             "GMAIL_PUBSUB_TOPIC",
-            "projects/continuum-hackathon/topics/continuum-gmail-topic",
+            "projects/continuum-506708/topics/continuum-gmail-topic",
         )
+    )
+    user_timezone: str = Field(
+        default_factory=lambda: os.environ.get("CONTINUUM_USER_TIMEZONE", "UTC")
     )
     token_file: str = Field(
         default_factory=lambda: os.environ.get("GOOGLE_CALENDAR_TOKEN_FILE", "token.json")

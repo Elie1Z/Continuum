@@ -1,5 +1,7 @@
-"""Continuum End-to-End Reconciliation Pipeline."""
+"""Continuum End-to-End Reconciliation Pipeline with concurrency leases, escalation, and distributed tracing."""
 
+import os
+import uuid
 from datetime import datetime, timezone
 from typing import Any
 
@@ -9,8 +11,15 @@ from continuum.models.schemas import (
     ExtractedEventFact,
     AuditLedgerEntry,
     VerificationResult,
+    PendingApproval,
 )
-from continuum.models.state import IntentionStatus, AuthorityTier
+from continuum.models.state import (
+    IntentionStatus,
+    AuthorityTier,
+    ActionClass,
+    EscalationReason,
+    LeaseStatus,
+)
 from continuum.semantic.extractor import SemanticExtractor
 from continuum.engine.invariants import InvariantEngine
 from continuum.policy.guard import PolicyGuard
@@ -26,17 +35,19 @@ from continuum.telemetry import (
     log_calendar_write,
     log_calendar_read_back,
     log_reconciliation_verified,
+    log_escalation_required,
 )
 
 
 class ReconciliationPipeline:
-    """Orchestrates the continuous state reconciliation causal chain."""
+    """Orchestrates the continuous state reconciliation causal chain with full traceability and concurrency safety."""
 
     def __init__(
         self,
         repository: StateRepository,
         calendar_adapter: CalendarAdapter,
         semantic_extractor: SemanticExtractor | None = None,
+        worker_id: str | None = None,
     ):
         self.repository = repository
         self.calendar_adapter = calendar_adapter
@@ -44,11 +55,13 @@ class ReconciliationPipeline:
         self.invariant_engine = InvariantEngine()
         self.policy_guard = PolicyGuard()
         self.verifier = ClosedLoopVerifier(calendar_adapter)
+        self.worker_id = worker_id or os.environ.get("HOSTNAME") or f"worker_{uuid.uuid4().hex[:6]}"
 
     def process_normalized_event(
         self,
         event: NormalizedEvent,
         reference_date: datetime | None = None,
+        reconciliation_id: str | None = None,
     ) -> dict[str, Any]:
         """Process any normalized event regardless of source (Gmail, Simulator, Webhook)."""
         return self.process_incoming_event(
@@ -56,6 +69,7 @@ class ReconciliationPipeline:
             raw_message_text=event.body,
             sender=event.sender,
             reference_date=reference_date,
+            reconciliation_id=reconciliation_id,
         )
 
     def process_incoming_event(
@@ -64,30 +78,74 @@ class ReconciliationPipeline:
         raw_message_text: str,
         sender: str = "Clinic Reception",
         reference_date: datetime | None = None,
+        reconciliation_id: str | None = None,
     ) -> dict[str, Any]:
-        """Process an incoming external event through the full reconciliation pipeline."""
-        
+        """Process an incoming external event through the full reconciliation pipeline with concurrency leases."""
+        recon_id = reconciliation_id or f"recon_{uuid.uuid4().hex[:10]}"
         causal_trace: list[str] = []
         causal_trace.append(f"1. EXTERNAL CHANGE RECEIVED: '{raw_message_text[:60]}...'")
 
-        # Step 1: Ingress Idempotency Check
+        # Step 1: Ingress Idempotency & Concurrency Lease
         event_hash = compute_event_hash(source_message_id, raw_message_text)
         if self.repository.is_event_processed(event_hash):
             causal_trace.append(f"2. IDEMPOTENCY GUARD: Event {event_hash[:10]} already processed. Duplicate skipped.")
             return {
                 "success": False,
                 "status": "DUPLICATE_IGNORED",
+                "reconciliation_id": recon_id,
                 "causal_trace": causal_trace,
             }
 
-        causal_trace.append(f"2. EVENT INGESTED: Ingested at unified boundary (Hash: {event_hash[:10]}...)")
+        # Concurrency Lock: Try acquiring transactional lease
+        lease_acquired = self.repository.acquire_event_lease(
+            event_hash=event_hash,
+            worker_id=self.worker_id,
+            lease_duration_seconds=300,
+        )
+        if not lease_acquired:
+            causal_trace.append(f"2. CONCURRENCY GUARD: Lease for {event_hash[:10]} is held by another active worker. Skipping duplicate race.")
+            return {
+                "success": False,
+                "status": "CONCURRENT_LEASE_ACTIVE",
+                "reconciliation_id": recon_id,
+                "causal_trace": causal_trace,
+            }
 
-        # Step 2: Gemini Semantic Fact Extraction
+        causal_trace.append(f"2. EVENT INGESTED & LEASE CLAIMED: Hash: {event_hash[:10]}... (Reconciliation: {recon_id})")
+
+        try:
+            return self._execute_reconciliation(
+                recon_id=recon_id,
+                event_hash=event_hash,
+                source_message_id=source_message_id,
+                raw_message_text=raw_message_text,
+                sender=sender,
+                reference_date=reference_date,
+                causal_trace=causal_trace,
+            )
+        finally:
+            # Release or finalize lease
+            self.repository.release_event_lease(event_hash, self.worker_id, status=LeaseStatus.RESOLVED)
+
+    def _execute_reconciliation(
+        self,
+        recon_id: str,
+        event_hash: str,
+        source_message_id: str,
+        raw_message_text: str,
+        sender: str,
+        reference_date: datetime | None,
+        causal_trace: list[str],
+    ) -> dict[str, Any]:
+        """Internal execution of reconciliation logic."""
+
+        # Step 2: Semantic Fact Extraction with Timezone Resolution
         try:
             fact = self.semantic_extractor.extract_fact(
                 raw_message=raw_message_text,
                 message_id=source_message_id,
                 reference_date=reference_date,
+                reconciliation_id=recon_id,
             )
             log_facts_extracted(
                 event_id=source_message_id,
@@ -95,10 +153,11 @@ class ReconciliationPipeline:
                 new_start=fact.new_start_time.isoformat(),
                 new_end=fact.new_end_time.isoformat(),
                 definitive=fact.is_definitive,
+                reconciliation_id=recon_id,
             )
             causal_trace.append(
                 f"3. GEMINI FACT EXTRACTION: {fact.event_type.value} -> New Time: "
-                f"{fact.new_start_time.strftime('%H:%M')}-{fact.new_end_time.strftime('%H:%M')} "
+                f"{fact.new_start_time.strftime('%H:%M')}-{fact.new_end_time.strftime('%H:%M')} UTC "
                 f"(Definitive: {fact.is_definitive})"
             )
         except Exception as e:
@@ -106,6 +165,7 @@ class ReconciliationPipeline:
             return {
                 "success": False,
                 "status": "EXTRACTION_FAILED",
+                "reconciliation_id": recon_id,
                 "error": str(e),
                 "causal_trace": causal_trace,
             }
@@ -119,10 +179,11 @@ class ReconciliationPipeline:
             return {
                 "success": False,
                 "status": "NO_MATCHING_COMMITMENT",
+                "reconciliation_id": recon_id,
                 "causal_trace": causal_trace,
             }
 
-        log_commitment_matched(source_message_id, matched_commitment.id, matched_commitment.title)
+        log_commitment_matched(source_message_id, matched_commitment.id, matched_commitment.title, reconciliation_id=recon_id)
         causal_trace.append(f"4. COMMITMENT MATCHED: '{matched_commitment.title}' (ID: {matched_commitment.id})")
 
         # Step 4: Requirement & Conflict Evaluation
@@ -142,6 +203,7 @@ class ReconciliationPipeline:
             fact=fact,
             calendar_events=calendar_events,
         )
+        action_plan.reconciliation_id = recon_id
 
         if conflict_report.drift_detected:
             log_state_drift_detected(
@@ -150,6 +212,7 @@ class ReconciliationPipeline:
                 new_start=fact.new_start_time.isoformat(),
                 pre_buffer=f"{conflict_report.pre_buffer_window[0].strftime('%H:%M')}-{conflict_report.pre_buffer_window[1].strftime('%H:%M')}",
                 post_buffer=f"{conflict_report.post_buffer_window[0].strftime('%H:%M')}-{conflict_report.post_buffer_window[1].strftime('%H:%M')}",
+                reconciliation_id=recon_id,
             )
             causal_trace.append(
                 f"5. STATE DRIFT DETECTED: Anchor moved from {matched_commitment.current_start.strftime('%H:%M')} "
@@ -162,7 +225,13 @@ class ReconciliationPipeline:
 
         # Step 5: Deterministic Policy Evaluation (Confidence != Authority)
         policy_decision = self.policy_guard.evaluate_policy(action_plan, matched_commitment, fact)
-        log_policy_decision(matched_commitment.id, policy_decision.tier.value, policy_decision.reason)
+        log_policy_decision(
+            commitment_id=matched_commitment.id,
+            tier=policy_decision.tier.value,
+            reason=policy_decision.reason,
+            action_class=policy_decision.action_class.value,
+            reconciliation_id=recon_id,
+        )
         causal_trace.append(f"6. POLICY: {policy_decision.tier.value} ({policy_decision.reason})")
 
         action_results: list[dict] = []
@@ -176,7 +245,7 @@ class ReconciliationPipeline:
                 new_start=action_plan.new_start,
                 new_end=action_plan.new_end,
             )
-            log_calendar_write(matched_commitment.id, matched_commitment.anchor_event_id, write_ok)
+            log_calendar_write(matched_commitment.id, matched_commitment.anchor_event_id, write_ok, reconciliation_id=recon_id)
             buffer_ids = self.calendar_adapter.create_or_update_buffers(
                 commitment_id=matched_commitment.id,
                 pre_window=action_plan.pre_buffer_window,
@@ -193,7 +262,7 @@ class ReconciliationPipeline:
                     f"7. GOOGLE CALENDAR UPDATED: Patched event {matched_commitment.anchor_event_id} to "
                     f"{action_plan.new_start.strftime('%H:%M')}-{action_plan.new_end.strftime('%H:%M')}"
                 )
-                
+
                 # Step 7: Closed-Loop Read-Back Verification
                 verification_result = self.verifier.verify_calendar_state(
                     event_id=matched_commitment.anchor_event_id,
@@ -210,6 +279,7 @@ class ReconciliationPipeline:
                     event_id=matched_commitment.anchor_event_id,
                     verified=verification_result.verified,
                     observed_start=observed_str,
+                    reconciliation_id=recon_id,
                 )
                 causal_trace.append(
                     f"8. GOOGLE CALENDAR READ BACK: Observed "
@@ -222,7 +292,7 @@ class ReconciliationPipeline:
                     causal_trace.append("10. VERIFIED: Read-back verified against calendar.")
                     final_status = IntentionStatus.RESOLVED
                     causal_trace.append("11. RECONCILIATION RESOLVED: Commitment state updated.")
-                    
+
                     # Update persisted commitment state
                     matched_commitment.current_start = action_plan.new_start
                     matched_commitment.current_end = action_plan.new_end
@@ -235,11 +305,25 @@ class ReconciliationPipeline:
                 causal_trace.append("7. GOOGLE CALENDAR WRITE FAILED: Actuator could not write to API.")
                 final_status = IntentionStatus.PENDING_RECONCILIATION
         else:
-            causal_trace.append("7. AUTONOMOUS ACTION BLOCKED: Escalated to human decision.")
-            final_status = IntentionStatus.PENDING_RECONCILIATION
+            # Human Escalation Path: Do nothing + ask
+            approval = PendingApproval(
+                reconciliation_id=recon_id,
+                commitment_id=matched_commitment.id,
+                reason=policy_decision.reason,
+                escalation_type=policy_decision.escalation_reason or EscalationReason.NON_DEFINITIVE,
+                proposed_start=action_plan.new_start,
+                proposed_end=action_plan.new_end,
+                status="PENDING",
+            )
+            self.repository.save_pending_approval(approval)
+            log_escalation_required(matched_commitment.id, policy_decision.reason, approval.id, reconciliation_id=recon_id)
+
+            causal_trace.append(f"7. AUTONOMOUS ACTION BLOCKED: Escalated to human approval record '{approval.id}'.")
+            final_status = IntentionStatus.ESCALATION_REQUIRED
 
         # Step 8: Audit Ledger Persistence
         audit_entry = AuditLedgerEntry(
+            reconciliation_id=recon_id,
             intention_id=matched_commitment.id,
             triggering_event={
                 "source_message_id": source_message_id,
@@ -254,14 +338,16 @@ class ReconciliationPipeline:
         )
         self.repository.append_audit_entry(audit_entry)
         self.repository.mark_event_processed(event_hash)
-        log_reconciliation_verified(matched_commitment.id, audit_entry.ledger_id, final_status.value)
+        log_reconciliation_verified(matched_commitment.id, audit_entry.ledger_id, final_status.value, reconciliation_id=recon_id)
         causal_trace.append(f"12. AUDIT EVENT STORED: Ledger entry {audit_entry.ledger_id} saved.")
 
         return {
             "success": (final_status == IntentionStatus.RESOLVED),
             "status": final_status.value,
+            "reconciliation_id": recon_id,
             "commitment_id": matched_commitment.id,
             "policy_tier": policy_decision.tier.value,
+            "action_class": policy_decision.action_class.value,
             "verification": verification_result.model_dump() if verification_result else None,
             "audit_ledger_id": audit_entry.ledger_id,
             "causal_trace": causal_trace,

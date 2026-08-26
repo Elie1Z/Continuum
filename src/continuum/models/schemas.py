@@ -5,7 +5,15 @@ from typing import Any
 from pydantic import BaseModel, Field
 import uuid
 
-from continuum.models.state import IntentionStatus, AuthorityTier, EventType, ActionType
+from continuum.models.state import (
+    IntentionStatus,
+    AuthorityTier,
+    ActionClass,
+    EscalationReason,
+    LeaseStatus,
+    EventType,
+    ActionType,
+)
 
 
 class Requirement(BaseModel):
@@ -25,6 +33,7 @@ class Commitment(BaseModel):
     anchor_event_id: str
     current_start: datetime
     current_end: datetime
+    timezone: str = "UTC"
     status: IntentionStatus = IntentionStatus.RECONCILED
     is_hard_anchor: bool = True
     entity_aliases: list[str] = Field(default_factory=list)
@@ -34,6 +43,7 @@ class Commitment(BaseModel):
 class ExtractedEventFact(BaseModel):
     """Structured fact parsed from unstructured incoming message by Gemini."""
     source_message_id: str
+    reconciliation_id: str | None = None
     event_type: EventType
     commitment_type: str = "MEDICAL_APPOINTMENT"
     title: str | None = None
@@ -42,6 +52,7 @@ class ExtractedEventFact(BaseModel):
     old_start_time: datetime | None = None
     new_start_time: datetime
     new_end_time: datetime
+    timezone: str = "UTC"
     is_definitive: bool = True
     summary_rationale: str
 
@@ -52,6 +63,7 @@ class CalendarEvent(BaseModel):
     summary: str
     start_time: datetime
     end_time: datetime
+    timezone: str = "UTC"
     is_solo_flexible: bool = False
     attendees_count: int = 1
     is_continuum_managed: bool = False
@@ -73,6 +85,7 @@ class ActionPlan(BaseModel):
     """Plan of atomic actions to reconcile the commitment."""
     commitment_id: str
     calendar_event_id: str
+    reconciliation_id: str | None = None
     new_start: datetime
     new_end: datetime
     pre_buffer_window: tuple[datetime, datetime]
@@ -85,6 +98,8 @@ class ActionPlan(BaseModel):
 class PolicyDecision(BaseModel):
     """Deterministic authority decision for an ActionPlan."""
     tier: AuthorityTier
+    action_class: ActionClass = ActionClass.AUTO_ALLOWED
+    escalation_reason: EscalationReason | None = None
     reason: str
 
 
@@ -98,9 +113,32 @@ class VerificationResult(BaseModel):
     error_message: str | None = None
 
 
+class PendingApproval(BaseModel):
+    """Human approval record persisted when an action requires human authority."""
+    id: str = Field(default_factory=lambda: f"appr_{uuid.uuid4().hex[:8]}")
+    reconciliation_id: str
+    commitment_id: str
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    reason: str
+    escalation_type: EscalationReason
+    proposed_start: datetime
+    proposed_end: datetime
+    status: str = "PENDING"  # PENDING, APPROVED, REJECTED
+
+
+class EventLease(BaseModel):
+    """Distributed coordination lease for multi-worker deduplication."""
+    event_hash: str
+    worker_id: str
+    acquired_at: datetime
+    expires_at: datetime
+    status: LeaseStatus = LeaseStatus.CLAIMED
+
+
 class AuditLedgerEntry(BaseModel):
     """Immutable audit record persisted in storage."""
     ledger_id: str = Field(default_factory=lambda: f"ledg_{uuid.uuid4().hex[:8]}")
+    reconciliation_id: str | None = None
     timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     intention_id: str
     triggering_event: dict[str, Any]

@@ -1,18 +1,26 @@
-"""Persistence repository for commitments, requirements, deduplication, and audit ledger."""
+"""Persistence repository for commitments, requirements, deduplication, leases, and audit ledger."""
 
 import os
 import json
+import uuid
 import hashlib
 import tempfile
 import logging
-from datetime import datetime, timezone
-from continuum.models.schemas import Commitment, Requirement, AuditLedgerEntry
+from datetime import datetime, timezone, timedelta
+from continuum.models.schemas import (
+    Commitment,
+    Requirement,
+    AuditLedgerEntry,
+    PendingApproval,
+    EventLease,
+)
+from continuum.models.state import LeaseStatus, EscalationReason
 
 logger = logging.getLogger(__name__)
 
 
 class StateRepository:
-    """Interface for Continuum state and audit ledger persistence."""
+    """Interface for Continuum state, leases, and audit ledger persistence."""
 
     def save_commitment(self, commitment: Commitment) -> None:
         raise NotImplementedError
@@ -47,6 +55,39 @@ class StateRepository:
     def get_mailbox_checkpoint(self, email: str) -> dict | None:
         raise NotImplementedError
 
+    # Concurrency control & distributed leases
+    def acquire_event_lease(self, event_hash: str, worker_id: str, lease_duration_seconds: int = 300) -> bool:
+        raise NotImplementedError
+
+    def release_event_lease(self, event_hash: str, worker_id: str, status: LeaseStatus = LeaseStatus.RESOLVED) -> None:
+        raise NotImplementedError
+
+    def get_event_lease(self, event_hash: str) -> EventLease | None:
+        raise NotImplementedError
+
+    def clean_expired_leases(self) -> int:
+        raise NotImplementedError
+
+    # Human escalation / approvals
+    def save_pending_approval(self, approval: PendingApproval) -> None:
+        raise NotImplementedError
+
+    def get_pending_approval(self, approval_id: str) -> PendingApproval | None:
+        raise NotImplementedError
+
+    def list_pending_approvals(self, status: str | None = None) -> list[PendingApproval]:
+        raise NotImplementedError
+
+    def update_pending_approval_status(self, approval_id: str, new_status: str) -> bool:
+        raise NotImplementedError
+
+    # Dead-letter storage
+    def save_dead_letter(self, source: str, payload: dict, error_message: str, is_retryable: bool) -> str:
+        raise NotImplementedError
+
+    def list_dead_letters(self) -> list[dict]:
+        raise NotImplementedError
+
 
 class InMemoryStateRepository(StateRepository):
     """In-memory implementation of StateRepository for testing and local execution."""
@@ -57,6 +98,9 @@ class InMemoryStateRepository(StateRepository):
         self.processed_hashes: set[str] = set()
         self.audit_ledger: list[AuditLedgerEntry] = []
         self.mailbox_checkpoints: dict[str, dict] = {}
+        self.leases: dict[str, EventLease] = {}
+        self.pending_approvals: dict[str, PendingApproval] = {}
+        self.dead_letters: list[dict] = []
 
     def save_commitment(self, commitment: Commitment) -> None:
         self.commitments[commitment.id] = commitment
@@ -98,9 +142,78 @@ class InMemoryStateRepository(StateRepository):
     def get_mailbox_checkpoint(self, email: str) -> dict | None:
         return self.mailbox_checkpoints.get(email)
 
+    def acquire_event_lease(self, event_hash: str, worker_id: str, lease_duration_seconds: int = 300) -> bool:
+        now = datetime.now(timezone.utc)
+        if event_hash in self.leases:
+            lease = self.leases[event_hash]
+            if lease.status in (LeaseStatus.RESOLVED, LeaseStatus.CLAIMED, LeaseStatus.PROCESSING):
+                if lease.expires_at > now:
+                    return False  # Active lease owned by worker
+                # Lease expired: recover safely
+                logger.warning(f"Lease for {event_hash} expired. Recovering lease for worker {worker_id}.")
+
+        expires = now + timedelta(seconds=lease_duration_seconds)
+        self.leases[event_hash] = EventLease(
+            event_hash=event_hash,
+            worker_id=worker_id,
+            acquired_at=now,
+            expires_at=expires,
+            status=LeaseStatus.CLAIMED,
+        )
+        return True
+
+    def release_event_lease(self, event_hash: str, worker_id: str, status: LeaseStatus = LeaseStatus.RESOLVED) -> None:
+        if event_hash in self.leases:
+            lease = self.leases[event_hash]
+            lease.status = status
+
+    def get_event_lease(self, event_hash: str) -> EventLease | None:
+        return self.leases.get(event_hash)
+
+    def clean_expired_leases(self) -> int:
+        now = datetime.now(timezone.utc)
+        count = 0
+        for k, v in list(self.leases.items()):
+            if v.expires_at <= now and v.status == LeaseStatus.CLAIMED:
+                v.status = LeaseStatus.EXPIRED
+                count += 1
+        return count
+
+    def save_pending_approval(self, approval: PendingApproval) -> None:
+        self.pending_approvals[approval.id] = approval
+
+    def get_pending_approval(self, approval_id: str) -> PendingApproval | None:
+        return self.pending_approvals.get(approval_id)
+
+    def list_pending_approvals(self, status: str | None = None) -> list[PendingApproval]:
+        if status:
+            return [a for a in self.pending_approvals.values() if a.status == status]
+        return list(self.pending_approvals.values())
+
+    def update_pending_approval_status(self, approval_id: str, new_status: str) -> bool:
+        if approval_id in self.pending_approvals:
+            self.pending_approvals[approval_id].status = new_status
+            return True
+        return False
+
+    def save_dead_letter(self, source: str, payload: dict, error_message: str, is_retryable: bool) -> str:
+        dl_id = f"dl_{uuid.uuid4().hex[:8]}"
+        self.dead_letters.append({
+            "id": dl_id,
+            "source": source,
+            "payload": payload,
+            "error_message": error_message,
+            "is_retryable": is_retryable,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        })
+        return dl_id
+
+    def list_dead_letters(self) -> list[dict]:
+        return list(self.dead_letters)
+
 
 class DurableJsonStateRepository(StateRepository):
-    """Durable JSON-file backed repository surviving container and process restarts (for local test environments)."""
+    """Durable JSON-file backed repository surviving process restarts (for local/test environments)."""
 
     def __init__(self, file_path: str = "continuum_state.json"):
         self.file_path = file_path
@@ -109,6 +222,9 @@ class DurableJsonStateRepository(StateRepository):
         self.processed_hashes: set[str] = set()
         self.audit_ledger: list[AuditLedgerEntry] = []
         self.mailbox_checkpoints: dict[str, dict] = {}
+        self.leases: dict[str, EventLease] = {}
+        self.pending_approvals: dict[str, PendingApproval] = {}
+        self.dead_letters: list[dict] = []
         self._load_from_disk()
 
     def _load_from_disk(self) -> None:
@@ -131,6 +247,15 @@ class DurableJsonStateRepository(StateRepository):
                 for e in data.get("audit_ledger", [])
             ]
             self.mailbox_checkpoints = data.get("mailbox_checkpoints", {})
+            self.leases = {
+                k: EventLease.model_validate(v)
+                for k, v in data.get("leases", {}).items()
+            }
+            self.pending_approvals = {
+                k: PendingApproval.model_validate(v)
+                for k, v in data.get("pending_approvals", {}).items()
+            }
+            self.dead_letters = data.get("dead_letters", [])
             logger.info(f"Loaded durable state from '{self.file_path}'.")
         except Exception as e:
             logger.error(f"Failed to read durable state from '{self.file_path}': {e}")
@@ -143,11 +268,13 @@ class DurableJsonStateRepository(StateRepository):
             "processed_hashes": list(self.processed_hashes),
             "audit_ledger": [e.model_dump(mode="json") for e in self.audit_ledger],
             "mailbox_checkpoints": self.mailbox_checkpoints,
+            "leases": {k: v.model_dump(mode="json") for k, v in self.leases.items()},
+            "pending_approvals": {k: v.model_dump(mode="json") for k, v in self.pending_approvals.items()},
+            "dead_letters": self.dead_letters,
             "last_persisted": datetime.now(timezone.utc).isoformat(),
         }
         dir_name = os.path.dirname(os.path.abspath(self.file_path))
         os.makedirs(dir_name, exist_ok=True)
-        # Write to temporary file in same directory for atomic rename
         with tempfile.NamedTemporaryFile("w", dir=dir_name, delete=False, encoding="utf-8") as tmp:
             json.dump(data, tmp, indent=2)
             tmp_path = tmp.name
@@ -198,9 +325,83 @@ class DurableJsonStateRepository(StateRepository):
     def get_mailbox_checkpoint(self, email: str) -> dict | None:
         return self.mailbox_checkpoints.get(email)
 
+    def acquire_event_lease(self, event_hash: str, worker_id: str, lease_duration_seconds: int = 300) -> bool:
+        now = datetime.now(timezone.utc)
+        if event_hash in self.leases:
+            lease = self.leases[event_hash]
+            if lease.status in (LeaseStatus.RESOLVED, LeaseStatus.CLAIMED, LeaseStatus.PROCESSING):
+                if lease.expires_at > now:
+                    return False
+                logger.warning(f"Lease for {event_hash} expired. Recovering lease for worker {worker_id}.")
+
+        expires = now + timedelta(seconds=lease_duration_seconds)
+        self.leases[event_hash] = EventLease(
+            event_hash=event_hash,
+            worker_id=worker_id,
+            acquired_at=now,
+            expires_at=expires,
+            status=LeaseStatus.CLAIMED,
+        )
+        self._persist_to_disk()
+        return True
+
+    def release_event_lease(self, event_hash: str, worker_id: str, status: LeaseStatus = LeaseStatus.RESOLVED) -> None:
+        if event_hash in self.leases:
+            self.leases[event_hash].status = status
+            self._persist_to_disk()
+
+    def get_event_lease(self, event_hash: str) -> EventLease | None:
+        return self.leases.get(event_hash)
+
+    def clean_expired_leases(self) -> int:
+        now = datetime.now(timezone.utc)
+        count = 0
+        for k, v in list(self.leases.items()):
+            if v.expires_at <= now and v.status == LeaseStatus.CLAIMED:
+                v.status = LeaseStatus.EXPIRED
+                count += 1
+        if count > 0:
+            self._persist_to_disk()
+        return count
+
+    def save_pending_approval(self, approval: PendingApproval) -> None:
+        self.pending_approvals[approval.id] = approval
+        self._persist_to_disk()
+
+    def get_pending_approval(self, approval_id: str) -> PendingApproval | None:
+        return self.pending_approvals.get(approval_id)
+
+    def list_pending_approvals(self, status: str | None = None) -> list[PendingApproval]:
+        if status:
+            return [a for a in self.pending_approvals.values() if a.status == status]
+        return list(self.pending_approvals.values())
+
+    def update_pending_approval_status(self, approval_id: str, new_status: str) -> bool:
+        if approval_id in self.pending_approvals:
+            self.pending_approvals[approval_id].status = new_status
+            self._persist_to_disk()
+            return True
+        return False
+
+    def save_dead_letter(self, source: str, payload: dict, error_message: str, is_retryable: bool) -> str:
+        dl_id = f"dl_{uuid.uuid4().hex[:8]}"
+        self.dead_letters.append({
+            "id": dl_id,
+            "source": source,
+            "payload": payload,
+            "error_message": error_message,
+            "is_retryable": is_retryable,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        })
+        self._persist_to_disk()
+        return dl_id
+
+    def list_dead_letters(self) -> list[dict]:
+        return list(self.dead_letters)
+
 
 class FirestoreStateRepository(StateRepository):
-    """Production managed Firestore repository for Cloud Run multi-instance persistence."""
+    """Production managed Firestore repository with distributed transaction leases."""
 
     def __init__(self, project_id: str | None = None, database_id: str = "(default)"):
         self.project_id = project_id or os.environ.get("GOOGLE_CLOUD_PROJECT") or "continuum-506708"
@@ -271,6 +472,103 @@ class FirestoreStateRepository(StateRepository):
         if doc.exists:
             return doc.to_dict()
         return None
+
+    def acquire_event_lease(self, event_hash: str, worker_id: str, lease_duration_seconds: int = 300) -> bool:
+        """Acquire lease via Firestore transaction to prevent multi-worker race conditions."""
+        from google.cloud import firestore
+        transaction = self.client.transaction()
+        lease_ref = self.client.collection("continuum_leases").document(event_hash)
+
+        @firestore.transactional
+        def _txn_acquire(txn):
+            snapshot = lease_ref.get(transaction=txn)
+            now = datetime.now(timezone.utc)
+            if snapshot.exists:
+                data = snapshot.to_dict()
+                expires_at = datetime.fromisoformat(data["expires_at"])
+                status = data.get("status", "CLAIMED")
+                if status in ("RESOLVED", "CLAIMED", "PROCESSING") and expires_at > now:
+                    return False  # Active lease owned by another worker
+
+            expires = now + timedelta(seconds=lease_duration_seconds)
+            txn.set(lease_ref, {
+                "event_hash": event_hash,
+                "worker_id": worker_id,
+                "acquired_at": now.isoformat(),
+                "expires_at": expires.isoformat(),
+                "status": "CLAIMED",
+            })
+            return True
+
+        try:
+            return _txn_acquire(transaction)
+        except Exception as e:
+            logger.error(f"Firestore transaction lease acquisition failed for {event_hash}: {e}")
+            return False
+
+    def release_event_lease(self, event_hash: str, worker_id: str, status: LeaseStatus = LeaseStatus.RESOLVED) -> None:
+        lease_ref = self.client.collection("continuum_leases").document(event_hash)
+        lease_ref.update({"status": status.value})
+
+    def get_event_lease(self, event_hash: str) -> EventLease | None:
+        doc = self.client.collection("continuum_leases").document(event_hash).get()
+        if doc.exists:
+            return EventLease.model_validate(doc.to_dict())
+        return None
+
+    def clean_expired_leases(self) -> int:
+        now = datetime.now(timezone.utc).isoformat()
+        query = self.client.collection("continuum_leases").where("status", "==", "CLAIMED").where("expires_at", "<=", now)
+        docs = query.stream()
+        count = 0
+        for doc in docs:
+            doc.reference.update({"status": LeaseStatus.EXPIRED.value})
+            count += 1
+        return count
+
+    def save_pending_approval(self, approval: PendingApproval) -> None:
+        doc_ref = self.client.collection("continuum_pending_approvals").document(approval.id)
+        doc_ref.set(approval.model_dump(mode="json"))
+
+    def get_pending_approval(self, approval_id: str) -> PendingApproval | None:
+        doc = self.client.collection("continuum_pending_approvals").document(approval_id).get()
+        if doc.exists:
+            return PendingApproval.model_validate(doc.to_dict())
+        return None
+
+    def list_pending_approvals(self, status: str | None = None) -> list[PendingApproval]:
+        col = self.client.collection("continuum_pending_approvals")
+        if status:
+            query = col.where("status", "==", status)
+            docs = query.stream()
+        else:
+            docs = col.stream()
+        return [PendingApproval.model_validate(d.to_dict()) for d in docs]
+
+    def update_pending_approval_status(self, approval_id: str, new_status: str) -> bool:
+        doc_ref = self.client.collection("continuum_pending_approvals").document(approval_id)
+        doc = doc_ref.get()
+        if doc.exists:
+            doc_ref.update({"status": new_status})
+            return True
+        return False
+
+    def save_dead_letter(self, source: str, payload: dict, error_message: str, is_retryable: bool) -> str:
+        dl_id = f"dl_{uuid.uuid4().hex[:8]}"
+        doc_ref = self.client.collection("continuum_dead_letters").document(dl_id)
+        doc_ref.set({
+            "id": dl_id,
+            "source": source,
+            "payload": payload,
+            "error_message": error_message,
+            "is_retryable": is_retryable,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        })
+        return dl_id
+
+    def list_dead_letters(self) -> list[dict]:
+        docs = self.client.collection("continuum_dead_letters").stream()
+        return [d.to_dict() for d in docs]
 
 
 def compute_event_hash(source_id: str, message_text: str) -> str:

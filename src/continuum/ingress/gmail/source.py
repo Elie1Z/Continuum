@@ -2,6 +2,7 @@
 
 import base64
 import json
+import uuid
 import logging
 from typing import Any
 from continuum.pipeline import ReconciliationPipeline
@@ -21,7 +22,7 @@ logger = logging.getLogger(__name__)
 
 
 class GmailEventSource:
-    """Processes Google Cloud Pub/Sub Gmail push notifications and bridges them into Continuum."""
+    """Processes Google Cloud Pub/Sub Gmail push notifications and bridges them into Continuum with retry classification."""
 
     def __init__(
         self,
@@ -33,13 +34,22 @@ class GmailEventSource:
         self.gmail_client = gmail_client
         self.checkpoint_manager = checkpoint_manager or GmailHistoryCheckpointManager(pipeline.repository)
 
-    def handle_pubsub_push(self, pubsub_payload: dict[str, Any]) -> dict[str, Any]:
-        """Handle incoming Google Cloud Pub/Sub push notification."""
+    def handle_pubsub_push(self, pubsub_payload: dict[str, Any], reconciliation_id: str | None = None) -> dict[str, Any]:
+        """Handle incoming Google Cloud Pub/Sub push notification with retry classification and dead-lettering."""
+        recon_id = reconciliation_id or f"recon_{uuid.uuid4().hex[:10]}"
         message_wrapper = pubsub_payload.get("message")
         if not message_wrapper or not isinstance(message_wrapper, dict):
+            self.pipeline.repository.save_dead_letter(
+                source="pubsub",
+                payload=pubsub_payload,
+                error_message="Missing 'message' field in Pub/Sub body",
+                is_retryable=False,
+            )
             return {
                 "success": False,
                 "status": "INVALID_PUBSUB_PAYLOAD",
+                "reconciliation_id": recon_id,
+                "is_retryable": False,
                 "error": "Missing 'message' field in Pub/Sub body",
             }
 
@@ -53,6 +63,8 @@ class GmailEventSource:
                 return {
                     "success": False,
                     "status": "DUPLICATE_PUBSUB_IGNORED",
+                    "reconciliation_id": recon_id,
+                    "is_retryable": False,
                     "pubsub_message_id": pubsub_msg_id,
                 }
 
@@ -61,9 +73,17 @@ class GmailEventSource:
             decoded_bytes = base64.b64decode(raw_data)
             notification = json.loads(decoded_bytes.decode("utf-8"))
         except Exception as e:
+            self.pipeline.repository.save_dead_letter(
+                source="pubsub",
+                payload=pubsub_payload,
+                error_message=f"Failed to decode Pub/Sub data: {str(e)}",
+                is_retryable=False,
+            )
             return {
                 "success": False,
                 "status": "INVALID_NOTIFICATION_DATA",
+                "reconciliation_id": recon_id,
+                "is_retryable": False,
                 "error": f"Failed to decode Pub/Sub data: {str(e)}",
             }
 
@@ -71,13 +91,22 @@ class GmailEventSource:
         new_history_id = notification.get("historyId")
 
         if not email_address or not new_history_id:
+            self.pipeline.repository.save_dead_letter(
+                source="pubsub",
+                payload=notification,
+                error_message="Missing emailAddress or historyId in notification",
+                is_retryable=False,
+            )
             return {
                 "success": False,
                 "status": "INVALID_NOTIFICATION_SCHEMA",
+                "reconciliation_id": recon_id,
+                "is_retryable": False,
                 "error": "Missing emailAddress or historyId in notification",
             }
 
-        log_pubsub_received(pubsub_msg_id, email_address, str(new_history_id))
+        log_pubsub_received(pubsub_msg_id, email_address, str(new_history_id), reconciliation_id=recon_id)
+        self.checkpoint_manager.record_notification_processed(email_address)
 
         # 3. Checkpoint Evaluation
         last_history_id = self.checkpoint_manager.get_last_history_id(email_address)
@@ -90,6 +119,8 @@ class GmailEventSource:
             return {
                 "success": True,
                 "status": "BASELINE_INITIALIZED",
+                "reconciliation_id": recon_id,
+                "is_retryable": False,
                 "email": email_address,
                 "history_id": str(new_history_id),
             }
@@ -100,6 +131,8 @@ class GmailEventSource:
             return {
                 "success": True,
                 "status": "NO_NEW_HISTORY",
+                "reconciliation_id": recon_id,
+                "is_retryable": False,
                 "last_history_id": last_history_id,
                 "current_history_id": str(new_history_id),
             }
@@ -110,22 +143,37 @@ class GmailEventSource:
                 start_history_id=last_history_id,
                 label_id="INBOX",
             )
-            log_gmail_history_fetched(str(new_history_id), len(history_records))
+            log_gmail_history_fetched(str(new_history_id), len(history_records), reconciliation_id=recon_id)
         except Exception as e:
             err_str = str(e).lower()
             if "404" in err_str or "expired" in err_str:
-                # History expired recovery path
+                # History expired recovery path: safe baseline resync without speculative calendar mutations
                 recovery = self.checkpoint_manager.handle_expired_checkpoint(email_address, str(new_history_id))
                 if pubsub_msg_id:
                     self.pipeline.repository.mark_event_processed(f"pubsub_{pubsub_msg_id}")
                 return {
                     "success": False,
                     "status": "HISTORY_EXPIRED_RESYNCHRONIZED",
+                    "reconciliation_id": recon_id,
+                    "is_retryable": False,
                     "recovery": recovery,
                 }
+
+            # Classify temporary vs permanent API error
+            is_retryable = any(code in err_str for code in ["429", "500", "503", "timeout", "unavailable", "connection"])
+            if not is_retryable:
+                self.pipeline.repository.save_dead_letter(
+                    source="gmail_history",
+                    payload={"email": email_address, "history_id": new_history_id},
+                    error_message=str(e),
+                    is_retryable=False,
+                )
+
             return {
                 "success": False,
                 "status": "GMAIL_API_FAILURE",
+                "reconciliation_id": recon_id,
+                "is_retryable": is_retryable,
                 "error": f"Failed to list history: {str(e)}",
             }
 
@@ -144,8 +192,8 @@ class GmailEventSource:
             try:
                 msg_data = self.gmail_client.get_message(msg_id)
                 normalized_event = parse_gmail_message(msg_data)
-                log_gmail_message_fetched(msg_id, msg_data.get("threadId"), normalized_event.sender)
-                log_event_normalized(msg_id, "gmail")
+                log_gmail_message_fetched(msg_id, msg_data.get("threadId"), normalized_event.sender, reconciliation_id=recon_id)
+                log_event_normalized(msg_id, "gmail", reconciliation_id=recon_id)
 
                 # Lightweight filtering: check if email looks schedule-related
                 if not self._is_schedule_candidate(normalized_event):
@@ -156,7 +204,10 @@ class GmailEventSource:
                     continue
 
                 # Ingest through the exact same Continuum pipeline boundary
-                res = self.pipeline.process_normalized_event(normalized_event)
+                res = self.pipeline.process_normalized_event(
+                    normalized_event,
+                    reconciliation_id=recon_id,
+                )
                 reconciliation_results.append({
                     "message_id": msg_id,
                     "reconciliation": res,
@@ -177,6 +228,8 @@ class GmailEventSource:
         return {
             "success": True,
             "status": "PROCESSED",
+            "reconciliation_id": recon_id,
+            "is_retryable": False,
             "email": email_address,
             "previous_history_id": last_history_id,
             "new_history_id": str(new_history_id),
