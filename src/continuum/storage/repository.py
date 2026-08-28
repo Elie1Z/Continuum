@@ -13,8 +13,9 @@ from continuum.models.schemas import (
     AuditLedgerEntry,
     PendingApproval,
     EventLease,
+    HumanDecision,
 )
-from continuum.models.state import LeaseStatus, EscalationReason
+from continuum.models.state import LeaseStatus, EscalationReason, DecisionStatus
 
 logger = logging.getLogger(__name__)
 
@@ -68,7 +69,7 @@ class StateRepository:
     def clean_expired_leases(self) -> int:
         raise NotImplementedError
 
-    # Human escalation / approvals
+    # Human escalation / approvals / decisions
     def save_pending_approval(self, approval: PendingApproval) -> None:
         raise NotImplementedError
 
@@ -79,6 +80,18 @@ class StateRepository:
         raise NotImplementedError
 
     def update_pending_approval_status(self, approval_id: str, new_status: str) -> bool:
+        raise NotImplementedError
+
+    def save_human_decision(self, decision: HumanDecision) -> None:
+        raise NotImplementedError
+
+    def get_human_decision(self, decision_id: str) -> HumanDecision | None:
+        raise NotImplementedError
+
+    def list_human_decisions(self, status: DecisionStatus | str | None = None) -> list[HumanDecision]:
+        raise NotImplementedError
+
+    def update_human_decision(self, decision: HumanDecision) -> bool:
         raise NotImplementedError
 
     # Dead-letter storage
@@ -100,6 +113,7 @@ class InMemoryStateRepository(StateRepository):
         self.mailbox_checkpoints: dict[str, dict] = {}
         self.leases: dict[str, EventLease] = {}
         self.pending_approvals: dict[str, PendingApproval] = {}
+        self.human_decisions: dict[str, HumanDecision] = {}
         self.dead_letters: list[dict] = []
 
     def save_commitment(self, commitment: Commitment) -> None:
@@ -196,6 +210,25 @@ class InMemoryStateRepository(StateRepository):
             return True
         return False
 
+    def save_human_decision(self, decision: HumanDecision) -> None:
+        self.human_decisions[decision.id] = decision
+
+    def get_human_decision(self, decision_id: str) -> HumanDecision | None:
+        return self.human_decisions.get(decision_id)
+
+    def list_human_decisions(self, status: DecisionStatus | str | None = None) -> list[HumanDecision]:
+        if status:
+            val = status.value if hasattr(status, "value") else str(status)
+            return [d for d in self.human_decisions.values() if d.status == val or d.status == status]
+        return list(self.human_decisions.values())
+
+    def update_human_decision(self, decision: HumanDecision) -> bool:
+        if decision.id in self.human_decisions:
+            self.human_decisions[decision.id] = decision
+            return True
+        self.human_decisions[decision.id] = decision
+        return True
+
     def save_dead_letter(self, source: str, payload: dict, error_message: str, is_retryable: bool) -> str:
         dl_id = f"dl_{uuid.uuid4().hex[:8]}"
         self.dead_letters.append({
@@ -224,6 +257,7 @@ class DurableJsonStateRepository(StateRepository):
         self.mailbox_checkpoints: dict[str, dict] = {}
         self.leases: dict[str, EventLease] = {}
         self.pending_approvals: dict[str, PendingApproval] = {}
+        self.human_decisions: dict[str, HumanDecision] = {}
         self.dead_letters: list[dict] = []
         self._load_from_disk()
 
@@ -255,6 +289,10 @@ class DurableJsonStateRepository(StateRepository):
                 k: PendingApproval.model_validate(v)
                 for k, v in data.get("pending_approvals", {}).items()
             }
+            self.human_decisions = {
+                k: HumanDecision.model_validate(v)
+                for k, v in data.get("human_decisions", {}).items()
+            }
             self.dead_letters = data.get("dead_letters", [])
             logger.info(f"Loaded durable state from '{self.file_path}'.")
         except Exception as e:
@@ -270,6 +308,7 @@ class DurableJsonStateRepository(StateRepository):
             "mailbox_checkpoints": self.mailbox_checkpoints,
             "leases": {k: v.model_dump(mode="json") for k, v in self.leases.items()},
             "pending_approvals": {k: v.model_dump(mode="json") for k, v in self.pending_approvals.items()},
+            "human_decisions": {k: v.model_dump(mode="json") for k, v in self.human_decisions.items()},
             "dead_letters": self.dead_letters,
             "last_persisted": datetime.now(timezone.utc).isoformat(),
         }
@@ -382,6 +421,24 @@ class DurableJsonStateRepository(StateRepository):
             self._persist_to_disk()
             return True
         return False
+
+    def save_human_decision(self, decision: HumanDecision) -> None:
+        self.human_decisions[decision.id] = decision
+        self._persist_to_disk()
+
+    def get_human_decision(self, decision_id: str) -> HumanDecision | None:
+        return self.human_decisions.get(decision_id)
+
+    def list_human_decisions(self, status: DecisionStatus | str | None = None) -> list[HumanDecision]:
+        if status:
+            val = status.value if hasattr(status, "value") else str(status)
+            return [d for d in self.human_decisions.values() if d.status == val or d.status == status]
+        return list(self.human_decisions.values())
+
+    def update_human_decision(self, decision: HumanDecision) -> bool:
+        self.human_decisions[decision.id] = decision
+        self._persist_to_disk()
+        return True
 
     def save_dead_letter(self, source: str, payload: dict, error_message: str, is_retryable: bool) -> str:
         dl_id = f"dl_{uuid.uuid4().hex[:8]}"
@@ -552,6 +609,31 @@ class FirestoreStateRepository(StateRepository):
             doc_ref.update({"status": new_status})
             return True
         return False
+
+    def save_human_decision(self, decision: HumanDecision) -> None:
+        doc_ref = self.client.collection("continuum_decisions").document(decision.id)
+        doc_ref.set(decision.model_dump(mode="json"))
+
+    def get_human_decision(self, decision_id: str) -> HumanDecision | None:
+        doc = self.client.collection("continuum_decisions").document(decision_id).get()
+        if doc.exists:
+            return HumanDecision.model_validate(doc.to_dict())
+        return None
+
+    def list_human_decisions(self, status: DecisionStatus | str | None = None) -> list[HumanDecision]:
+        col = self.client.collection("continuum_decisions")
+        if status:
+            val = status.value if hasattr(status, "value") else str(status)
+            query = col.where("status", "==", val)
+            docs = query.stream()
+        else:
+            docs = col.stream()
+        return [HumanDecision.model_validate(d.to_dict()) for d in docs]
+
+    def update_human_decision(self, decision: HumanDecision) -> bool:
+        doc_ref = self.client.collection("continuum_decisions").document(decision.id)
+        doc_ref.set(decision.model_dump(mode="json"))
+        return True
 
     def save_dead_letter(self, source: str, payload: dict, error_message: str, is_retryable: bool) -> str:
         dl_id = f"dl_{uuid.uuid4().hex[:8]}"

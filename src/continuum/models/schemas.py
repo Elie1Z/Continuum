@@ -13,6 +13,8 @@ from continuum.models.state import (
     LeaseStatus,
     EventType,
     ActionType,
+    CommitmentClassification,
+    DecisionStatus,
 )
 
 
@@ -64,6 +66,7 @@ class CalendarEvent(BaseModel):
     start_time: datetime
     end_time: datetime
     timezone: str = "UTC"
+    classification: CommitmentClassification = CommitmentClassification.FLEXIBLE_PERSONAL
     is_solo_flexible: bool = False
     attendees_count: int = 1
     is_continuum_managed: bool = False
@@ -113,8 +116,34 @@ class VerificationResult(BaseModel):
     error_message: str | None = None
 
 
+class HumanDecisionOption(BaseModel):
+    """An actionable choice presented to the user for a pending decision."""
+    action: str = "REQUEST_CLINIC_RESCHEDULE"
+    label: str = "Ask clinic to reschedule"
+    description: str = "Ask the clinic for another available time while keeping the investor pitch protected."
+
+
+class HumanDecision(BaseModel):
+    """Persistent decision card requiring human authority when autonomous mutation is denied."""
+    id: str = Field(default_factory=lambda: f"decision_{uuid.uuid4().hex[:8]}")
+    reconciliation_id: str
+    commitment_id: str
+    status: DecisionStatus = DecisionStatus.AWAITING_USER
+    reason: str = "PROTECTED_COMMITMENT_CONFLICT"
+    summary: str
+    new_time_range: str = ""
+    conflicting_event_title: str = ""
+    conflicting_event_time: str = ""
+    recommended_action: str = "REQUEST_CLINIC_RESCHEDULE"
+    options: list[HumanDecisionOption] = Field(default_factory=lambda: [HumanDecisionOption()])
+    selected_action: str | None = None
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    resolved_at: datetime | None = None
+    draft_id: str | None = None
+
+
 class PendingApproval(BaseModel):
-    """Human approval record persisted when an action requires human authority."""
+    """Legacy approval record maintained for backwards compatibility."""
     id: str = Field(default_factory=lambda: f"appr_{uuid.uuid4().hex[:8]}")
     reconciliation_id: str
     commitment_id: str

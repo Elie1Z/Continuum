@@ -1,6 +1,7 @@
 """Deterministic invariant, requirement, and conflict calculation engine."""
 
 from datetime import timedelta
+from continuum.models.state import CommitmentClassification
 from continuum.models.schemas import (
     Commitment,
     Requirement,
@@ -88,7 +89,13 @@ class InvariantEngine:
 
             if overlap_start < overlap_end:
                 # Collision detected
-                if event.id in req.protected_event_ids or event.attendees_count > 1 or not event.is_solo_flexible:
+                is_protected = (
+                    event.id in req.protected_event_ids
+                    or getattr(event, "classification", None) == CommitmentClassification.PROTECTED_EXTERNAL
+                    or event.attendees_count > 1
+                    or not event.is_solo_flexible
+                )
+                if is_protected:
                     conflicting_ids.append(event.id)
                 else:
                     affected_solo_ids.append(event.id)

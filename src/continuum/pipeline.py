@@ -12,6 +12,8 @@ from continuum.models.schemas import (
     AuditLedgerEntry,
     VerificationResult,
     PendingApproval,
+    HumanDecision,
+    HumanDecisionOption,
 )
 from continuum.models.state import (
     IntentionStatus,
@@ -19,6 +21,7 @@ from continuum.models.state import (
     ActionClass,
     EscalationReason,
     LeaseStatus,
+    DecisionStatus,
 )
 from continuum.semantic.extractor import SemanticExtractor
 from continuum.engine.invariants import InvariantEngine
@@ -48,6 +51,7 @@ class ReconciliationPipeline:
         calendar_adapter: CalendarAdapter,
         semantic_extractor: SemanticExtractor | None = None,
         worker_id: str | None = None,
+        gmail_client: Any | None = None,
     ):
         self.repository = repository
         self.calendar_adapter = calendar_adapter
@@ -56,6 +60,7 @@ class ReconciliationPipeline:
         self.policy_guard = PolicyGuard()
         self.verifier = ClosedLoopVerifier(calendar_adapter)
         self.worker_id = worker_id or os.environ.get("HOSTNAME") or f"worker_{uuid.uuid4().hex[:6]}"
+        self.gmail_client = gmail_client
 
     def process_normalized_event(
         self,
@@ -193,10 +198,11 @@ class ReconciliationPipeline:
         if not req:
             req = Requirement(commitment_id=matched_commitment.id, pre_buffer_minutes=30, post_buffer_minutes=30)
 
-        # Query surrounding timeline
+        # Query surrounding timeline including full travel buffer window
+        pre_win, post_win = self.invariant_engine.calculate_travel_windows(fact, req)
         calendar_events = self.calendar_adapter.list_events(
-            time_min=fact.new_start_time,
-            time_max=fact.new_end_time,
+            time_min=pre_win[0],
+            time_max=post_win[1],
         )
 
         conflict_report, action_plan = self.invariant_engine.detect_conflicts(
@@ -311,20 +317,69 @@ class ReconciliationPipeline:
                 final_status = IntentionStatus.PENDING_RECONCILIATION
         else:
             # Human Escalation Path: Do nothing + ask
-            approval = PendingApproval(
-                reconciliation_id=recon_id,
-                commitment_id=matched_commitment.id,
-                reason=policy_decision.reason,
-                escalation_type=policy_decision.escalation_reason or EscalationReason.NON_DEFINITIVE,
-                proposed_start=action_plan.new_start,
-                proposed_end=action_plan.new_end,
-                status="PENDING",
-            )
-            self.repository.save_pending_approval(approval)
-            log_escalation_required(matched_commitment.id, policy_decision.reason, approval.id, reconciliation_id=recon_id)
+            if action_plan.affects_protected_commitment or policy_decision.escalation_reason == EscalationReason.PROTECTED_EVENT:
+                # Truthful external state update
+                matched_commitment.current_start = action_plan.new_start
+                matched_commitment.current_end = action_plan.new_end
+                matched_commitment.status = IntentionStatus.PENDING_RECONCILIATION
+                self.repository.save_commitment(matched_commitment)
+                final_status = IntentionStatus.PENDING_RECONCILIATION
 
-            causal_trace.append(f"7. AUTONOMOUS ACTION BLOCKED: Escalated to human approval record '{approval.id}'.")
-            final_status = IntentionStatus.ESCALATION_REQUIRED
+                # Find details of conflicting protected event
+                conflicting_title = "Protected Commitment"
+                conflicting_time_str = ""
+                if conflict_report.conflicting_event_ids:
+                    matched_conflicts = [ev for ev in calendar_events if ev.id in conflict_report.conflicting_event_ids]
+                    if matched_conflicts:
+                        conflicting_title = matched_conflicts[0].summary or "Protected Commitment"
+                        conflicting_time_str = f"{matched_conflicts[0].start_time.strftime('%H:%M')}–{matched_conflicts[0].end_time.strftime('%H:%M')} UTC"
+
+                time_range_str = f"{action_plan.new_start.strftime('%H:%M')}–{action_plan.new_end.strftime('%H:%M')} UTC"
+                existing_decisions = [
+                    d for d in self.repository.list_human_decisions(status=DecisionStatus.AWAITING_USER)
+                    if d.commitment_id == matched_commitment.id and d.new_time_range == time_range_str
+                ]
+                if not existing_decisions:
+                    decision = HumanDecision(
+                        reconciliation_id=recon_id,
+                        commitment_id=matched_commitment.id,
+                        status=DecisionStatus.AWAITING_USER,
+                        reason="PROTECTED_COMMITMENT_CONFLICT",
+                        summary=f"Your {matched_commitment.title} now overlaps {conflicting_title}.",
+                        new_time_range=time_range_str,
+                        conflicting_event_title=conflicting_title,
+                        conflicting_event_time=conflicting_time_str,
+                        recommended_action="REQUEST_CLINIC_RESCHEDULE",
+                        options=[
+                            HumanDecisionOption(
+                                action="REQUEST_CLINIC_RESCHEDULE",
+                                label="Ask clinic to reschedule",
+                                description="Ask the clinic for another available time while keeping the investor pitch protected.",
+                            )
+                        ],
+                    )
+                    self.repository.save_human_decision(decision)
+                    decision_id = decision.id
+                else:
+                    decision_id = existing_decisions[0].id
+
+                causal_trace.append(f"7. AUTONOMOUS ACTION DENIED: Protected commitment conflict detected ({conflicting_title}).")
+                causal_trace.append(f"8. HUMAN DECISION CARD CREATED: '{decision_id}' awaiting user authority.")
+            else:
+                approval = PendingApproval(
+                    reconciliation_id=recon_id,
+                    commitment_id=matched_commitment.id,
+                    reason=policy_decision.reason,
+                    escalation_type=policy_decision.escalation_reason or EscalationReason.NON_DEFINITIVE,
+                    proposed_start=action_plan.new_start,
+                    proposed_end=action_plan.new_end,
+                    status="PENDING",
+                )
+                self.repository.save_pending_approval(approval)
+                causal_trace.append(f"7. AUTONOMOUS ACTION BLOCKED: Escalated to human approval record '{approval.id}'.")
+                final_status = IntentionStatus.ESCALATION_REQUIRED
+
+            log_escalation_required(matched_commitment.id, policy_decision.reason, recon_id, reconciliation_id=recon_id)
 
         # Step 8: Audit Ledger Persistence
         audit_entry = AuditLedgerEntry(

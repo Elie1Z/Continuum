@@ -172,7 +172,7 @@ class SemanticExtractor:
         sender = "Clinic Reception"
 
         # Intent classification
-        is_definitive = any(w in lower for w in ["moved", "rescheduled", "confirmed", "will now begin", "brought forward", "adjusted"])
+        is_definitive = any(w in lower for w in ["moved", "rescheduled", "reschedule", "confirmed", "will now begin", "brought forward", "adjusted"])
         event_type = EventType.RESCHEDULE_CONFIRMED if is_definitive else EventType.RESCHEDULE_PROPOSED
 
         # Time extraction logic converted to UTC instant via wall_clock_to_utc

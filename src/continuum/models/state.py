@@ -7,9 +7,24 @@ class IntentionStatus(str, Enum):
     """Lifecycle status of a persistent intention / commitment."""
     RECONCILED = "RECONCILED"  # State A: Current reality satisfies user's intention & requirements
     DRIFT_DETECTED = "DRIFT_DETECTED"  # State B: External change detected, evaluation in progress
-    PENDING_RECONCILIATION = "PENDING_RECONCILIATION"  # State C: Conflict detected, awaiting external resolution
+    PENDING_RECONCILIATION = "PENDING_RECONCILIATION"  # State C: Conflict detected, awaiting resolution
     ESCALATION_REQUIRED = "ESCALATION_REQUIRED"  # State D: Ambiguous or protected conflict awaiting human approval
+    PENDING_EXTERNAL_CONFIRMATION = "PENDING_EXTERNAL_CONFIRMATION"  # State E: User approved action (e.g. email draft), awaiting external clinic response
     RESOLVED = "RESOLVED"  # Reconciled after multi-turn loop resolution
+
+
+class CommitmentClassification(str, Enum):
+    """Classification of calendar commitments determining autonomous authority."""
+    FLEXIBLE_PERSONAL = "FLEXIBLE_PERSONAL"  # Solo focus work, Continuum-created travel blocks, private flexible blocks
+    PROTECTED_EXTERNAL = "PROTECTED_EXTERNAL"  # Investor pitch, interview, multi-attendee meeting, hard external commitments
+
+
+class DecisionStatus(str, Enum):
+    """Lifecycle status of a human decision awaiting user authorization."""
+    AWAITING_USER = "AWAITING_USER"  # Needs human authority
+    APPROVED = "APPROVED"  # User authorized the specific action
+    REJECTED = "REJECTED"  # User rejected the proposal
+    DISMISSED = "DISMISSED"  # User dismissed without action
 
 
 class AuthorityTier(str, Enum):

@@ -1,6 +1,7 @@
-"""Gmail API client adapter and deterministic mock for testing."""
+"""Gmail API client adapter and deterministic mock for testing with draft creation support."""
 
 import os
+import uuid
 import logging
 from typing import Any
 from continuum.credentials import ProductionCredentialLoader, GMAIL_READONLY_SCOPE
@@ -20,13 +21,17 @@ class GmailClientInterface:
     def get_message(self, message_id: str) -> dict[str, Any]:
         raise NotImplementedError
 
+    def create_draft(self, recipient: str, subject: str, body: str) -> dict[str, Any]:
+        raise NotImplementedError
+
 
 class MockGmailClient(GmailClientInterface):
-    """Deterministic mock of Gmail API for testing push notifications, history, and message retrieval."""
+    """Deterministic mock of Gmail API for testing push notifications, history, message retrieval, and drafts."""
 
     def __init__(self):
         self.messages: dict[str, dict[str, Any]] = {}
         self.history_records: list[dict[str, Any]] = []
+        self.drafts: list[dict[str, Any]] = []
         self.current_history_id: int = 1000
         self.simulate_api_error: bool = False
         self.simulate_expired_history: bool = False
@@ -87,11 +92,9 @@ class MockGmailClient(GmailClientInterface):
         if self.simulate_api_error:
             raise RuntimeError("Gmail API list_history error: 500 Internal Server Error")
         if self.simulate_expired_history:
-            # Simulate Gmail 404 when startHistoryId is too old
             raise RuntimeError("404: Requested historyId is too old and expired.")
 
         start_num = int(start_history_id)
-        # Return history records strictly greater than startHistoryId
         results = [
             h for h in self.history_records
             if int(h["id"]) > start_num
@@ -104,6 +107,24 @@ class MockGmailClient(GmailClientInterface):
         if message_id not in self.messages:
             raise KeyError(f"Message {message_id} not found in mock mailbox")
         return self.messages[message_id]
+
+    def create_draft(self, recipient: str, subject: str, body: str) -> dict[str, Any]:
+        if self.simulate_api_error:
+            raise RuntimeError("Gmail API create_draft error: 503 Service Unavailable")
+        draft_id = f"draft_{len(self.drafts) + 1}"
+        draft_obj = {
+            "id": draft_id,
+            "status": "DRAFT_CREATED",
+            "message": {
+                "id": f"msg_{draft_id}",
+                "threadId": f"thread_{draft_id}",
+                "recipient": recipient,
+                "subject": subject,
+                "body": body,
+            },
+        }
+        self.drafts.append(draft_obj)
+        return draft_obj
 
 
 class LiveGmailClient(GmailClientInterface):
@@ -159,3 +180,42 @@ class LiveGmailClient(GmailClientInterface):
             id=message_id,
             format="full",
         ).execute()
+
+    def create_draft(self, recipient: str, subject: str, body: str) -> dict[str, Any]:
+        """Create a real Gmail draft or prepare drafted action if compose scope is restricted."""
+        import base64
+        from email.mime.text import MIMEText
+
+        if not self.service:
+            raise RuntimeError("Gmail client not authenticated.")
+
+        message = MIMEText(body)
+        message["to"] = recipient
+        message["subject"] = subject
+        raw_message = base64.urlsafe_b64encode(message.as_bytes()).decode("utf-8")
+
+        try:
+            draft = self.service.users().drafts().create(
+                userId="me",
+                body={"message": {"raw": raw_message}},
+            ).execute()
+            return {
+                "id": draft.get("id"),
+                "status": "DRAFT_CREATED",
+                "recipient": recipient,
+                "subject": subject,
+                "body": body,
+            }
+        except Exception as e:
+            err_str = str(e).lower()
+            if "insufficient" in err_str or "403" in err_str or "permission" in err_str:
+                logger.warning(f"Gmail token lacks gmail.compose scope. Preparing draft in Continuum state: {e}")
+                return {
+                    "id": f"local_draft_{uuid.uuid4().hex[:8]}",
+                    "status": "DRAFT_PREPARED_LOCAL",
+                    "recipient": recipient,
+                    "subject": subject,
+                    "body": body,
+                    "note": "Token has read-only scope; draft recorded in Continuum state.",
+                }
+            raise
