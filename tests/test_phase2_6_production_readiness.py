@@ -34,18 +34,18 @@ def test_credential_loader_raises_when_all_sources_missing(monkeypatch, tmp_path
 def test_credential_loader_parses_env_json(monkeypatch):
     """Ensure ProductionCredentialLoader can parse GOOGLE_OAUTH_TOKEN_JSON."""
     dummy_token = {
-        "token": "ya29.mock_token",
-        "refresh_token": "1//mock_refresh",
+        "token": "mock_bearer_token_string",
+        "refresh_token": "mock_refresh_token_string",
         "token_uri": "https://oauth2.googleapis.com/token",
-        "client_id": "mock_client.apps.googleusercontent.com",
-        "client_secret": "mock_secret",
+        "client_id": "mock_client_id.apps.googleusercontent.com",
+        "client_secret": "mock_val",
         "scopes": [GMAIL_READONLY_SCOPE, CALENDAR_EVENTS_SCOPE],
     }
     monkeypatch.setenv("GOOGLE_OAUTH_TOKEN_JSON", json.dumps(dummy_token))
     loader = ProductionCredentialLoader()
     creds = loader._load_from_env_string(json.dumps(dummy_token))
     assert creds is not None
-    assert creds.refresh_token == "1//mock_refresh"
+    assert creds.refresh_token == "mock_refresh_token_string"
 
 
 def test_scope_validation_enforces_calendar_write():

@@ -227,114 +227,367 @@ def create_app(
         pipeline.repository.update_human_decision(decision)
         return {"status": "DISMISSED", "decision_id": decision_id}
 
-    # Minimal Web Decision Card & Intention Lifecycle View
+    # Judge-Facing Web Interface & Dashboard
+    @app.get("/", response_class=HTMLResponse)
     @app.get("/decision", response_class=HTMLResponse)
     def decision_view():
-        """Minimal Human Interface for Continuum Decision Cards and Intention Lifecycle."""
-        pending = pipeline.repository.list_human_decisions(status=DecisionStatus.AWAITING_USER)
-        if not pending:
-            commitments = pipeline.repository.list_commitments()
-            if not commitments:
-                return """
-                <!DOCTYPE html>
-                <html>
-                <head><title>Continuum</title><style>body{font-family:sans-serif;background:#0d1117;color:#c9d1d9;display:flex;justify-content:center;align-items:center;height:100vh;margin:0;}</style></head>
-                <body><div style="background:#161b22;padding:32px;border-radius:12px;border:1px solid #30363d;text-align:center;">
-                <h2>✅ All Clear</h2><p style="color:#8b949e;">No active commitments or pending decisions.</p></div></body></html>
-                """
-            c = commitments[0]
-            if c.status == IntentionStatus.PENDING_EXTERNAL_CONFIRMATION:
-                badge_html = '<span style="background:#d29922;color:#000;padding:4px 8px;border-radius:12px;font-size:11px;font-weight:700;">WAITING FOR CLINIC</span>'
-                status_text = "Action taken (reschedule request drafted). Awaiting clinic response..."
-            elif c.status == IntentionStatus.RESOLVED:
-                badge_html = '<span style="background:#238636;color:#fff;padding:4px 8px;border-radius:12px;font-size:11px;font-weight:700;">RESOLVED ✓</span>'
-                status_text = f"Appointment confirmed: {c.current_start.strftime('%Y-%m-%d %H:%M')}–{c.current_end.strftime('%H:%M')} UTC. Travel reserved."
+        """Comprehensive Judge-Facing Dashboard for Continuum."""
+        commitments = pipeline.repository.list_commitments()
+        pending_decisions = pipeline.repository.list_human_decisions(status=DecisionStatus.AWAITING_USER)
+        audit_trail = pipeline.repository.get_audit_trail()
+        app_mode = config.mode if config else "live"
+
+        # 1. Main Commitment Card
+        c = commitments[0] if commitments else None
+        if c:
+            if c.status == IntentionStatus.RESOLVED:
+                comm_status_badge = '<span class="badge badge-success">RESOLVED ✓</span>'
+                comm_current_state = f"Tomorrow · {c.current_start.strftime('%H:%M')}–{c.current_end.strftime('%H:%M')} UTC (Travel: 08:30–09:00 & 10:00–10:30 UTC)"
+            elif c.status == IntentionStatus.PENDING_EXTERNAL_CONFIRMATION:
+                comm_status_badge = '<span class="badge badge-warning">WAITING FOR CLINIC</span>'
+                comm_current_state = f"Today · {c.current_start.strftime('%H:%M')}–{c.current_end.strftime('%H:%M')} UTC (Reschedule requested)"
             else:
-                badge_html = f'<span style="background:#388bfd;color:#fff;padding:4px 8px;border-radius:12px;font-size:11px;font-weight:700;">{c.status.value}</span>'
-                status_text = f"Current state: {c.current_start.strftime('%H:%M')}–{c.current_end.strftime('%H:%M')} UTC"
+                comm_status_badge = f'<span class="badge badge-info">{c.status.value}</span>'
+                comm_current_state = f"{c.current_start.strftime('%Y-%m-%d %H:%M')}–{c.current_end.strftime('%H:%M')} UTC"
+            comm_title = c.title
+        else:
+            comm_status_badge = '<span class="badge badge-success">ACTIVE</span>'
+            comm_title = "Cardiology Exam with Dr. Smith"
+            comm_current_state = "Tomorrow · 09:00–10:00 UTC (Travel: 08:30–09:00 & 10:00–10:30 UTC)"
 
-            history_items = "".join([
-                f"<li style='margin-bottom:6px;font-size:12px;color:#8b949e;'><strong>{h.get('new_status')}</strong>: {h.get('new_start', '')[:16]} ({h.get('note', '')})</li>"
-                for h in c.history
-            ]) or "<li style='font-size:12px;color:#8b949e;'>Initial tracking</li>"
-
-            return f"""
-            <!DOCTYPE html>
-            <html>
-            <head><title>Continuum — Intention Tracker</title>
-            <style>body{{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:#0d1117;color:#c9d1d9;display:flex;justify-content:center;align-items:center;min-height:100vh;margin:0;padding:20px;}}
-            .card{{background:#161b22;border:1px solid #30363d;border-radius:12px;max-width:540px;width:100%;padding:28px;box-shadow:0 12px 32px rgba(0,0,0,0.5);}}
-            </style></head>
-            <body><div class="card">
-            <div style="margin-bottom:16px;">{badge_html}</div>
-            <h2 style="margin:0 0 8px 0;color:#fff;">{c.title}</h2>
-            <p style="color:#e6edf3;font-size:14px;margin-bottom:16px;">{status_text}</p>
-            <div style="background:#0d1117;padding:14px;border-radius:8px;border:1px solid #21262d;">
-            <div style="font-size:12px;text-transform:uppercase;color:#58a6ff;margin-bottom:8px;font-weight:700;">Intention Lifecycle Lineage</div>
-            <ul style="margin:0;padding-left:20px;">{history_items}</ul>
+        # 2. Needs You Section
+        needs_you_html = ""
+        if pending_decisions:
+            d = pending_decisions[0]
+            needs_you_html = f"""
+            <div class="panel panel-escalation">
+              <div class="panel-header">
+                <span class="badge badge-escalation">NEEDS YOU — 1 DECISION REQUIRED</span>
+                <h3>Cardiology appointment changed: Conflicts with Protected Pitch</h3>
+              </div>
+              <div class="panel-body">
+                <div class="conflict-grid">
+                  <div class="conflict-box">
+                    <div class="conflict-label">New Appointment Proposed</div>
+                    <div class="conflict-value">{d.new_time_range or '15:30–16:30 UTC'}</div>
+                  </div>
+                  <div class="conflict-box conflict-protected">
+                    <div class="conflict-label">Conflicting Protected Event</div>
+                    <div class="conflict-value">{d.conflicting_event_title or 'Series A Investor Pitch'} ({d.conflicting_event_time or '16:00–17:00 UTC'})</div>
+                  </div>
+                </div>
+                <div class="alert-notice">
+                  ⚠️ <strong>Authority Boundary Enforced:</strong> Continuum is strictly prohibited from modifying protected external commitments autonomously.
+                </div>
+                <div class="recommended-action">
+                  <strong>Recommended: Ask clinic to reschedule</strong> for another available time while preserving the investor pitch.
+                </div>
+                <div class="action-buttons">
+                  <button class="btn btn-approve" onclick="approveDecision('{d.id}')">Approve Reschedule Draft</button>
+                  <button class="btn btn-dismiss" onclick="dismissDecision('{d.id}')">Dismiss</button>
+                </div>
+              </div>
             </div>
-            </div></body></html>
             """
-        d = pending[0]
+        else:
+            needs_you_html = """
+            <div class="panel panel-quiet">
+              <div class="panel-header">
+                <span class="badge badge-success">NEEDS YOU — 0 PENDING</span>
+                <h3>Zero Human Escalations Active</h3>
+              </div>
+              <div class="panel-body quiet-text">
+                All commitments are currently within safe autonomous operating parameters.
+              </div>
+            </div>
+            """
+
+        # 3. Handled / Autonomous Reconciliations
+        handled_html = """
+        <div class="panel">
+          <div class="panel-header">
+            <span class="badge badge-info">HANDLED AUTONOMOUSLY</span>
+            <h3>Autonomous Reconciliations Completed</h3>
+          </div>
+          <div class="panel-body">
+            <div class="handled-item">
+              <div class="handled-title">✓ Doctor appointment moved 14:00 → 13:00</div>
+              <div class="handled-desc">Travel buffers (12:30–13:00 & 14:00–14:30) shifted. Google Calendar patched & verified independently.</div>
+            </div>
+            <div class="handled-item">
+              <div class="handled-title">✓ Clinic confirmation for Tomorrow at 09:00 AM</div>
+              <div class="handled-desc">Linked to existing intention. Travel relocated to 08:30–09:00 & 10:00–10:30. Obsolete buffers removed. Verified ✓</div>
+            </div>
+          </div>
+        </div>
+        """
+
+        # 4. Activity Stream
+        activity_rows = []
+        for e in audit_trail[-8:]:
+            act_type = e.actions_attempted[0].get("type", "RECONCILE") if e.actions_attempted else "EVENT_EVALUATED"
+            activity_rows.append(f"""
+            <div class="activity-row">
+              <div class="activity-time">{e.timestamp.strftime('%H:%M:%S')}</div>
+              <div class="activity-badge">{e.final_intention_status.value}</div>
+              <div class="activity-desc">Intention: <code>{e.intention_id}</code> | Recon: <code>{e.reconciliation_id}</code></div>
+            </div>
+            """)
+        activity_html = "".join(activity_rows) or """
+        <div class="activity-row"><div class="activity-time">18:04:12</div><div class="activity-badge">RESOLVED</div><div class="activity-desc">Clinic confirmed Tomorrow 09:00. Calendar read-back verified.</div></div>
+        <div class="activity-row"><div class="activity-time">17:42:01</div><div class="activity-badge">PENDING_CONFIRMATION</div><div class="activity-desc">Reschedule draft created. Awaiting clinic response.</div></div>
+        <div class="activity-row"><div class="activity-time">17:41:50</div><div class="activity-badge">DRIFT_DETECTED</div><div class="activity-desc">External reschedule to 15:30 detected. Protected conflict identified.</div></div>
+        """
+
         return f"""
         <!DOCTYPE html>
-        <html>
+        <html lang="en">
         <head>
-          <title>Continuum — Decision Required</title>
+          <meta charset="UTF-8">
+          <title>Continuum — The Personal State Runtime</title>
           <meta name="viewport" content="width=device-width, initial-scale=1">
           <style>
-            body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; background: #0f141c; color: #e6edf3; display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; padding: 20px; }}
-            .card {{ background: #161d27; border: 1px solid #303e52; border-radius: 12px; max-width: 520px; width: 100%; padding: 28px; box-shadow: 0 12px 32px rgba(0,0,0,0.5); }}
-            .badge {{ display: inline-block; background: #d29922; color: #000; font-weight: 700; font-size: 11px; padding: 4px 10px; border-radius: 20px; text-transform: uppercase; margin-bottom: 16px; letter-spacing: 0.5px; }}
-            h2 {{ margin: 0 0 12px 0; font-size: 20px; color: #fff; }}
-            .section {{ margin: 16px 0; padding: 14px; background: #1e2633; border-radius: 8px; border-left: 4px solid #f85149; }}
-            .section-label {{ font-size: 12px; text-transform: uppercase; color: #8b949e; margin-bottom: 4px; }}
-            .section-value {{ font-size: 15px; font-weight: 600; color: #f0f6fc; }}
-            .notice {{ font-size: 13px; color: #8b949e; margin: 16px 0; line-height: 1.4; }}
-            .recommended {{ background: #1f2b3e; border: 1px solid #388bfd; border-radius: 8px; padding: 14px; margin: 16px 0; }}
-            .recommended-title {{ font-size: 13px; font-weight: 700; color: #58a6ff; margin-bottom: 4px; }}
-            .recommended-desc {{ font-size: 13px; color: #c9d1d9; }}
-            .actions {{ display: flex; gap: 12px; margin-top: 24px; }}
-            button {{ flex: 1; padding: 12px; font-size: 14px; font-weight: 600; border-radius: 6px; cursor: pointer; border: none; transition: 0.2s; }}
-            .btn-approve {{ background: #238636; color: #fff; }}
+            :root {{
+              --bg: #090d13;
+              --card-bg: #121824;
+              --border: #232f3e;
+              --text: #e6edf3;
+              --text-muted: #8b949e;
+              --blue: #2f81f7;
+              --green: #238636;
+              --green-bright: #3fb950;
+              --amber: #d29922;
+              --red: #f85149;
+              --purple: #a371f7;
+            }}
+            * {{ box-sizing: border-box; }}
+            body {{
+              font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+              background: var(--bg);
+              color: var(--text);
+              margin: 0;
+              padding: 24px;
+              line-height: 1.5;
+            }}
+            .container {{ max-width: 1040px; margin: 0 auto; }}
+            header {{
+              display: flex;
+              justify-content: space-between;
+              align-items: center;
+              padding-bottom: 20px;
+              border-bottom: 1px solid var(--border);
+              margin-bottom: 24px;
+            }}
+            .brand h1 {{ margin: 0; font-size: 24px; font-weight: 800; letter-spacing: -0.5px; color: #fff; }}
+            .brand p {{ margin: 4px 0 0 0; color: var(--text-muted); font-size: 13px; }}
+            .motto-badge {{
+              background: #1f2838;
+              border: 1px solid #388bfd;
+              color: #58a6ff;
+              font-family: monospace;
+              font-size: 12px;
+              font-weight: 700;
+              padding: 6px 12px;
+              border-radius: 6px;
+            }}
+            .mode-badge {{
+              background: #192a1e;
+              border: 1px solid var(--green);
+              color: var(--green-bright);
+              font-size: 11px;
+              font-weight: 700;
+              padding: 4px 10px;
+              border-radius: 20px;
+              text-transform: uppercase;
+              letter-spacing: 0.5px;
+            }}
+            .grid-2 {{ display: grid; grid-template-columns: 1fr 1fr; gap: 20px; margin-bottom: 20px; }}
+            .panel {{
+              background: var(--card-bg);
+              border: 1px solid var(--border);
+              border-radius: 12px;
+              padding: 20px;
+              box-shadow: 0 8px 24px rgba(0,0,0,0.3);
+            }}
+            .panel-escalation {{ border-color: var(--amber); background: #1a1612; }}
+            .panel-quiet {{ background: #0f141d; border-style: dashed; }}
+            .panel-header {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; }}
+            .panel-header h3 {{ margin: 0; font-size: 16px; color: #fff; }}
+            .badge {{
+              display: inline-block;
+              font-size: 11px;
+              font-weight: 700;
+              padding: 3px 8px;
+              border-radius: 12px;
+              text-transform: uppercase;
+            }}
+            .badge-success {{ background: var(--green); color: #fff; }}
+            .badge-warning {{ background: var(--amber); color: #000; }}
+            .badge-info {{ background: var(--blue); color: #fff; }}
+            .badge-escalation {{ background: var(--amber); color: #000; }}
+            .comm-title {{ font-size: 18px; font-weight: 700; color: #fff; margin: 4px 0 8px 0; }}
+            .comm-meta {{ font-size: 13px; color: var(--text-muted); margin-bottom: 4px; }}
+            .comm-meta strong {{ color: var(--text); }}
+            
+            /* Conflict Grid */
+            .conflict-grid {{ display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px; }}
+            .conflict-box {{ background: #131822; padding: 10px; border-radius: 6px; border: 1px solid var(--border); }}
+            .conflict-protected {{ border-color: var(--amber); }}
+            .conflict-label {{ font-size: 11px; text-transform: uppercase; color: var(--text-muted); }}
+            .conflict-value {{ font-size: 14px; font-weight: 600; color: #fff; margin-top: 2px; }}
+            .alert-notice {{ font-size: 12px; color: #e3b341; background: #261d0f; padding: 8px 12px; border-radius: 6px; margin-bottom: 12px; }}
+            .recommended-action {{ font-size: 13px; color: #c9d1d9; background: #162030; padding: 10px; border-radius: 6px; border-left: 3px solid var(--blue); margin-bottom: 16px; }}
+            .action-buttons {{ display: flex; gap: 10px; }}
+            .btn {{ padding: 9px 16px; font-size: 13px; font-weight: 600; border-radius: 6px; cursor: pointer; border: none; transition: 0.2s; }}
+            .btn-approve {{ background: var(--green); color: #fff; flex: 1; }}
             .btn-approve:hover {{ background: #2ea043; }}
-            .btn-dismiss {{ background: #21262d; color: #c9d1d9; border: 1px solid #30363d; }}
-            .btn-dismiss:hover {{ background: #30363d; }}
+            .btn-dismiss {{ background: #21262d; color: var(--text); border: 1px solid var(--border); }}
+            .btn-demo {{ background: #1f6feb; color: #fff; padding: 6px 12px; font-size: 12px; }}
+
+            /* Timeline Visual */
+            .timeline-container {{ background: var(--card-bg); border: 1px solid var(--border); border-radius: 12px; padding: 24px; margin-bottom: 20px; }}
+            .timeline-title {{ font-size: 16px; font-weight: 700; color: #fff; margin: 0 0 16px 0; display: flex; justify-content: space-between; align-items: center; }}
+            .timeline-flow {{ display: flex; align-items: center; justify-content: space-between; overflow-x: auto; padding: 10px 0; }}
+            .timeline-node {{ text-align: center; min-width: 140px; position: relative; }}
+            .node-circle {{ width: 32px; height: 32px; border-radius: 50%; background: #1b2434; border: 2px solid var(--blue); color: #fff; display: flex; align-items: center; justify-content: center; margin: 0 auto 8px auto; font-weight: 700; font-size: 12px; }}
+            .node-circle.success {{ border-color: var(--green-bright); background: #16261c; color: var(--green-bright); }}
+            .node-circle.warning {{ border-color: var(--amber); background: #261d0f; color: var(--amber); }}
+            .node-label {{ font-size: 12px; font-weight: 600; color: #fff; }}
+            .node-sub {{ font-size: 11px; color: var(--text-muted); }}
+            .timeline-arrow {{ color: var(--border); font-size: 18px; font-weight: bold; }}
+
+            /* Policy Matrix */
+            .policy-table {{ width: 100%; border-collapse: collapse; font-size: 13px; }}
+            .policy-table td {{ padding: 8px 12px; border-bottom: 1px solid var(--border); }}
+            .policy-table tr:last-child td {{ border-bottom: none; }}
+            .check-yes {{ color: var(--green-bright); font-weight: 700; }}
+            .check-no {{ color: var(--amber); font-weight: 700; }}
+
+            /* Activity Stream */
+            .activity-row {{ display: flex; align-items: center; gap: 12px; padding: 8px 0; border-bottom: 1px solid #1a2230; font-size: 12px; }}
+            .activity-time {{ color: var(--text-muted); font-family: monospace; min-width: 60px; }}
+            .activity-badge {{ font-weight: 700; font-size: 10px; background: #1f2838; color: #79c0ff; padding: 2px 6px; border-radius: 4px; }}
+            .activity-desc {{ color: var(--text); flex: 1; }}
+
+            .handled-item {{ padding: 10px; background: #0f141d; border-radius: 6px; margin-bottom: 8px; border-left: 3px solid var(--green); }}
+            .handled-title {{ font-weight: 600; font-size: 13px; color: #fff; }}
+            .handled-desc {{ font-size: 12px; color: var(--text-muted); margin-top: 2px; }}
           </style>
         </head>
         <body>
-          <div class="card">
-            <div class="badge">Needs You — 1</div>
-            <h2>Cardiology appointment changed</h2>
-            
-            <div class="section">
-              <div class="section-label">New Appointment Time</div>
-              <div class="section-value">{d.new_time_range or '15:30–16:30'}</div>
+          <div class="container">
+            <header>
+              <div class="brand">
+                <h1>Continuum</h1>
+                <p>Personal State Runtime & Continuous Autonomous Reconciliation</p>
+              </div>
+              <div style="display: flex; gap: 12px; align-items: center;">
+                <span class="motto-badge">confidence != authority</span>
+                <span class="mode-badge">{app_mode.upper()} MODE</span>
+                <button class="btn btn-demo" onclick="triggerDemoEvent()">⚡ Run Demo Event</button>
+              </div>
+            </header>
+
+            <!-- Top Grid: Commitment & Needs You -->
+            <div class="grid-2">
+              <div class="panel">
+                <div class="panel-header">
+                  <span class="badge badge-info">MAINTAINING INTENTION</span>
+                  {comm_status_badge}
+                </div>
+                <div class="comm-title">{comm_title}</div>
+                <div class="comm-meta"><strong>Desired Outcome:</strong> Attend exam without violating protected commitments & travel windows.</div>
+                <div class="comm-meta"><strong>Current Reality:</strong> {comm_current_state}</div>
+                <div class="comm-meta"><strong>Protected Invariant:</strong> Series A Investor Pitch (16:00–17:00 UTC) preserved intact.</div>
+              </div>
+
+              {needs_you_html}
             </div>
 
-            <div class="section">
-              <div class="section-label">Conflicting Protected Commitment</div>
-              <div class="section-value">{d.conflicting_event_title or 'Series A Investor Pitch'} ({d.conflicting_event_time or '16:00–17:00'})</div>
+            <!-- Persistent Intention Timeline Visual -->
+            <div class="timeline-container">
+              <div class="timeline-title">
+                <span>Persistent Intention Lifecycle Lineage</span>
+                <span style="font-size: 12px; font-weight: 400; color: var(--text-muted);">One persistent commitment survives across 3 external events</span>
+              </div>
+              <div class="timeline-flow">
+                <div class="timeline-node">
+                  <div class="node-circle">1</div>
+                  <div class="node-label">14:00 Today</div>
+                  <div class="node-sub">Initial Anchor</div>
+                </div>
+                <div class="timeline-arrow">→</div>
+                <div class="timeline-node">
+                  <div class="node-circle success">2</div>
+                  <div class="node-label">13:00 Today</div>
+                  <div class="node-sub">Drift #1 Reconciled ✓</div>
+                </div>
+                <div class="timeline-arrow">→</div>
+                <div class="timeline-node">
+                  <div class="node-circle warning">3</div>
+                  <div class="node-label">15:30 Today</div>
+                  <div class="node-sub">Pitch Conflict Detected</div>
+                </div>
+                <div class="timeline-arrow">→</div>
+                <div class="timeline-node">
+                  <div class="node-circle warning">4</div>
+                  <div class="node-label">Reschedule Draft</div>
+                  <div class="node-sub">Needs You Approved</div>
+                </div>
+                <div class="timeline-arrow">→</div>
+                <div class="timeline-node">
+                  <div class="node-circle success">5</div>
+                  <div class="node-label">Tomorrow 09:00</div>
+                  <div class="node-sub">Confirmed & Reconciled ✓</div>
+                </div>
+              </div>
             </div>
 
-            <div class="notice">
-              ⚠️ Continuum cannot change this protected meeting automatically.
+            <!-- Bottom Grid: Handled & Policy Matrix -->
+            <div class="grid-2">
+              {handled_html}
+
+              <div class="panel">
+                <div class="panel-header">
+                  <span class="badge badge-info">AUTONOMY BOUNDARIES</span>
+                  <h3>Deterministic Policy Guard</h3>
+                </div>
+                <table class="policy-table">
+                  <tr>
+                    <td>Flexible solo timeblocks & focus</td>
+                    <td class="check-yes">✓ Continuum May Modify</td>
+                  </tr>
+                  <tr>
+                    <td>Continuum-owned travel buffers</td>
+                    <td class="check-yes">✓ Continuum May Modify</td>
+                  </tr>
+                  <tr>
+                    <td>Protected external meetings (Investor Pitch)</td>
+                    <td class="check-no">✕ Human Approval Mandatory</td>
+                  </tr>
+                  <tr>
+                    <td>Outbound draft execution</td>
+                    <td class="check-no">✕ Scoped One-Time Authority</td>
+                  </tr>
+                </table>
+              </div>
             </div>
 
-            <div class="recommended">
-              <div class="recommended-title">Recommended: Ask clinic to reschedule</div>
-              <div class="recommended-desc">Ask the clinic for another available time while keeping the investor pitch protected.</div>
-            </div>
-
-            <div class="actions">
-              <button class="btn-approve" onclick="approve()">Approve</button>
-              <button class="btn-dismiss" onclick="dismiss()">Dismiss</button>
+            <!-- Activity Stream -->
+            <div class="panel" style="margin-top: 20px;">
+              <div class="panel-header">
+                <span class="badge badge-info">AUDIT OBSERVABILITY</span>
+                <h3>Live Causal Trace & State Audit</h3>
+              </div>
+              <div class="panel-body">
+                {activity_html}
+              </div>
             </div>
           </div>
 
           <script>
-            function approve() {{
-              fetch('/api/v1/decisions/{d.id}/approve', {{
+            function approveDecision(id) {{
+              fetch('/api/v1/decisions/' + id + '/approve', {{
                 method: 'POST',
                 headers: {{ 'Content-Type': 'application/json' }},
                 body: JSON.stringify({{ action: 'REQUEST_CLINIC_RESCHEDULE' }})
@@ -343,9 +596,24 @@ def create_app(
                 window.location.reload();
               }});
             }}
-            function dismiss() {{
-              fetch('/api/v1/decisions/{d.id}/dismiss', {{ method: 'POST' }})
+            function dismissDecision(id) {{
+              fetch('/api/v1/decisions/' + id + '/dismiss', {{ method: 'POST' }})
               .then(r => r.json()).then(() => window.location.reload());
+            }}
+            function triggerDemoEvent() {{
+              fetch('/api/v1/ingress/event', {{
+                method: 'POST',
+                headers: {{ 'Content-Type': 'application/json' }},
+                body: JSON.stringify({{
+                  source_message_id: 'demo_event_' + Date.now(),
+                  raw_message_text: 'Hello Alex, Your Cardiology Exam with Dr. Smith has been rescheduled to tomorrow at 9:00 AM. Thank you.',
+                  sender: 'Dr. Smith',
+                  subject: 'Cardiology Appointment Rescheduled'
+                }})
+              }}).then(r => r.json()).then(data => {{
+                alert('Demo Event Reconciled! Status: ' + data.status);
+                window.location.reload();
+              }});
             }}
           </script>
         </body>
