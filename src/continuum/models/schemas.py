@@ -40,6 +40,31 @@ class Commitment(BaseModel):
     is_hard_anchor: bool = True
     entity_aliases: list[str] = Field(default_factory=list)
     requirements: Requirement | None = None
+    history: list[dict[str, Any]] = Field(default_factory=list)
+
+    def record_transition(
+        self,
+        new_start: datetime,
+        new_end: datetime,
+        new_status: IntentionStatus,
+        note: str = "",
+        recon_id: str | None = None,
+    ) -> None:
+        """Record an immutable state transition in this commitment's historical lineage."""
+        self.history.append({
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "previous_start": self.current_start.isoformat(),
+            "previous_end": self.current_end.isoformat(),
+            "previous_status": self.status.value,
+            "new_start": new_start.isoformat(),
+            "new_end": new_end.isoformat(),
+            "new_status": new_status.value,
+            "note": note,
+            "reconciliation_id": recon_id,
+        })
+        self.current_start = new_start
+        self.current_end = new_end
+        self.status = new_status
 
 
 class ExtractedEventFact(BaseModel):

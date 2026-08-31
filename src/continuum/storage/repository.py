@@ -47,6 +47,9 @@ class StateRepository:
     def append_audit_entry(self, entry: AuditLedgerEntry) -> None:
         raise NotImplementedError
 
+    def get_audit_entry(self, ledger_id: str) -> AuditLedgerEntry | None:
+        raise NotImplementedError
+
     def get_audit_trail(self, intention_id: str | None = None) -> list[AuditLedgerEntry]:
         raise NotImplementedError
 
@@ -139,6 +142,12 @@ class InMemoryStateRepository(StateRepository):
 
     def append_audit_entry(self, entry: AuditLedgerEntry) -> None:
         self.audit_ledger.append(entry)
+
+    def get_audit_entry(self, ledger_id: str) -> AuditLedgerEntry | None:
+        for entry in self.audit_ledger:
+            if entry.ledger_id == ledger_id:
+                return entry
+        return None
 
     def get_audit_trail(self, intention_id: str | None = None) -> list[AuditLedgerEntry]:
         if intention_id:
@@ -347,6 +356,12 @@ class DurableJsonStateRepository(StateRepository):
         self.audit_ledger.append(entry)
         self._persist_to_disk()
 
+    def get_audit_entry(self, ledger_id: str) -> AuditLedgerEntry | None:
+        for entry in self.audit_ledger:
+            if entry.ledger_id == ledger_id:
+                return entry
+        return None
+
     def get_audit_trail(self, intention_id: str | None = None) -> list[AuditLedgerEntry]:
         if intention_id:
             return [e for e in self.audit_ledger if e.intention_id == intention_id]
@@ -505,6 +520,12 @@ class FirestoreStateRepository(StateRepository):
     def append_audit_entry(self, entry: AuditLedgerEntry) -> None:
         doc_ref = self.client.collection("continuum_audit_ledger").document(entry.ledger_id)
         doc_ref.set(entry.model_dump(mode="json"))
+
+    def get_audit_entry(self, ledger_id: str) -> AuditLedgerEntry | None:
+        doc = self.client.collection("continuum_audit_ledger").document(ledger_id).get()
+        if doc.exists:
+            return AuditLedgerEntry.model_validate(doc.to_dict())
+        return None
 
     def get_audit_trail(self, intention_id: str | None = None) -> list[AuditLedgerEntry]:
         col = self.client.collection("continuum_audit_ledger")

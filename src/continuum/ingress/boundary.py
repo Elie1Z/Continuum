@@ -227,18 +227,53 @@ def create_app(
         pipeline.repository.update_human_decision(decision)
         return {"status": "DISMISSED", "decision_id": decision_id}
 
-    # Minimal Web Decision Card
+    # Minimal Web Decision Card & Intention Lifecycle View
     @app.get("/decision", response_class=HTMLResponse)
     def decision_view():
-        """Minimal Human Interface for Continuum Decision Cards."""
+        """Minimal Human Interface for Continuum Decision Cards and Intention Lifecycle."""
         pending = pipeline.repository.list_human_decisions(status=DecisionStatus.AWAITING_USER)
         if not pending:
-            return """
+            commitments = pipeline.repository.list_commitments()
+            if not commitments:
+                return """
+                <!DOCTYPE html>
+                <html>
+                <head><title>Continuum</title><style>body{font-family:sans-serif;background:#0d1117;color:#c9d1d9;display:flex;justify-content:center;align-items:center;height:100vh;margin:0;}</style></head>
+                <body><div style="background:#161b22;padding:32px;border-radius:12px;border:1px solid #30363d;text-align:center;">
+                <h2>✅ All Clear</h2><p style="color:#8b949e;">No active commitments or pending decisions.</p></div></body></html>
+                """
+            c = commitments[0]
+            if c.status == IntentionStatus.PENDING_EXTERNAL_CONFIRMATION:
+                badge_html = '<span style="background:#d29922;color:#000;padding:4px 8px;border-radius:12px;font-size:11px;font-weight:700;">WAITING FOR CLINIC</span>'
+                status_text = "Action taken (reschedule request drafted). Awaiting clinic response..."
+            elif c.status == IntentionStatus.RESOLVED:
+                badge_html = '<span style="background:#238636;color:#fff;padding:4px 8px;border-radius:12px;font-size:11px;font-weight:700;">RESOLVED ✓</span>'
+                status_text = f"Appointment confirmed: {c.current_start.strftime('%Y-%m-%d %H:%M')}–{c.current_end.strftime('%H:%M')} UTC. Travel reserved."
+            else:
+                badge_html = f'<span style="background:#388bfd;color:#fff;padding:4px 8px;border-radius:12px;font-size:11px;font-weight:700;">{c.status.value}</span>'
+                status_text = f"Current state: {c.current_start.strftime('%H:%M')}–{c.current_end.strftime('%H:%M')} UTC"
+
+            history_items = "".join([
+                f"<li style='margin-bottom:6px;font-size:12px;color:#8b949e;'><strong>{h.get('new_status')}</strong>: {h.get('new_start', '')[:16]} ({h.get('note', '')})</li>"
+                for h in c.history
+            ]) or "<li style='font-size:12px;color:#8b949e;'>Initial tracking</li>"
+
+            return f"""
             <!DOCTYPE html>
             <html>
-            <head><title>Continuum</title><style>body{font-family:sans-serif;background:#0d1117;color:#c9d1d9;display:flex;justify-content:center;align-items:center;height:100vh;margin:0;}</style></head>
-            <body><div style="background:#161b22;padding:32px;border-radius:12px;border:1px solid #30363d;text-align:center;">
-            <h2>✅ All Clear</h2><p style="color:#8b949e;">No decisions currently requiring human authority.</p></div></body></html>
+            <head><title>Continuum — Intention Tracker</title>
+            <style>body{{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:#0d1117;color:#c9d1d9;display:flex;justify-content:center;align-items:center;min-height:100vh;margin:0;padding:20px;}}
+            .card{{background:#161b22;border:1px solid #30363d;border-radius:12px;max-width:540px;width:100%;padding:28px;box-shadow:0 12px 32px rgba(0,0,0,0.5);}}
+            </style></head>
+            <body><div class="card">
+            <div style="margin-bottom:16px;">{badge_html}</div>
+            <h2 style="margin:0 0 8px 0;color:#fff;">{c.title}</h2>
+            <p style="color:#e6edf3;font-size:14px;margin-bottom:16px;">{status_text}</p>
+            <div style="background:#0d1117;padding:14px;border-radius:8px;border:1px solid #21262d;">
+            <div style="font-size:12px;text-transform:uppercase;color:#58a6ff;margin-bottom:8px;font-weight:700;">Intention Lifecycle Lineage</div>
+            <ul style="margin:0;padding-left:20px;">{history_items}</ul>
+            </div>
+            </div></body></html>
             """
         d = pending[0]
         return f"""

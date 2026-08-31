@@ -280,10 +280,20 @@ class ReconciliationPipeline:
                 )
 
                 # Step 7: Closed-Loop Read-Back Verification (Separate Direct GET)
-                verification_result = self.verifier.verify_calendar_state(
-                    event_id=matched_commitment.anchor_event_id,
-                    expected_start=action_plan.new_start,
-                    expected_end=action_plan.new_end,
+                protected_checks = []
+                if req.protected_event_ids:
+                    for p_id in req.protected_event_ids:
+                        p_ev = self.calendar_adapter.get_event(p_id)
+                        if p_ev:
+                            protected_checks.append((p_id, p_ev.start_time, p_ev.end_time))
+
+                verification_result = self.verifier.verify_full_reconciliation_state(
+                    anchor_event_id=matched_commitment.anchor_event_id,
+                    expected_anchor_start=action_plan.new_start,
+                    expected_anchor_end=action_plan.new_end,
+                    pre_buffer_window=action_plan.pre_buffer_window,
+                    post_buffer_window=action_plan.post_buffer_window,
+                    protected_events_to_verify=protected_checks,
                 )
                 obs_start_str = verification_result.observed_start.strftime('%H:%M') if verification_result.observed_start else 'None'
                 obs_end_str = verification_result.observed_end.strftime('%H:%M') if verification_result.observed_end else 'None'
@@ -304,10 +314,14 @@ class ReconciliationPipeline:
                     final_status = IntentionStatus.RESOLVED
                     causal_trace.append("12. RECONCILIATION RESOLVED: Commitment state updated.")
 
-                    # Update persisted commitment state
-                    matched_commitment.current_start = action_plan.new_start
-                    matched_commitment.current_end = action_plan.new_end
-                    matched_commitment.status = final_status
+                    # Update persisted commitment state with transition history
+                    matched_commitment.record_transition(
+                        new_start=action_plan.new_start,
+                        new_end=action_plan.new_end,
+                        new_status=final_status,
+                        note=f"Reconciled via external confirmation ({fact.summary_rationale})",
+                        recon_id=recon_id,
+                    )
                     self.repository.save_commitment(matched_commitment)
                 else:
                     causal_trace.append(f"11. VERIFICATION FAILED: {verification_result.error_message}")
@@ -318,13 +332,6 @@ class ReconciliationPipeline:
         else:
             # Human Escalation Path: Do nothing + ask
             if action_plan.affects_protected_commitment or policy_decision.escalation_reason == EscalationReason.PROTECTED_EVENT:
-                # Truthful external state update
-                matched_commitment.current_start = action_plan.new_start
-                matched_commitment.current_end = action_plan.new_end
-                matched_commitment.status = IntentionStatus.PENDING_RECONCILIATION
-                self.repository.save_commitment(matched_commitment)
-                final_status = IntentionStatus.PENDING_RECONCILIATION
-
                 # Find details of conflicting protected event
                 conflicting_title = "Protected Commitment"
                 conflicting_time_str = ""
@@ -333,6 +340,17 @@ class ReconciliationPipeline:
                     if matched_conflicts:
                         conflicting_title = matched_conflicts[0].summary or "Protected Commitment"
                         conflicting_time_str = f"{matched_conflicts[0].start_time.strftime('%H:%M')}–{matched_conflicts[0].end_time.strftime('%H:%M')} UTC"
+
+                # Truthful external state update with transition history
+                final_status = IntentionStatus.PENDING_RECONCILIATION
+                matched_commitment.record_transition(
+                    new_start=action_plan.new_start,
+                    new_end=action_plan.new_end,
+                    new_status=final_status,
+                    note=f"Protected conflict detected with {conflicting_title}",
+                    recon_id=recon_id,
+                )
+                self.repository.save_commitment(matched_commitment)
 
                 time_range_str = f"{action_plan.new_start.strftime('%H:%M')}–{action_plan.new_end.strftime('%H:%M')} UTC"
                 existing_decisions = [

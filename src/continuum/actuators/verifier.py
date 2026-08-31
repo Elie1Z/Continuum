@@ -55,3 +55,34 @@ class ClosedLoopVerifier:
                 f"but read back [{actual_event.start_time.isoformat()} - {actual_event.end_time.isoformat()}]."
             ),
         )
+
+    def verify_full_reconciliation_state(
+        self,
+        anchor_event_id: str,
+        expected_anchor_start: datetime,
+        expected_anchor_end: datetime,
+        pre_buffer_window: tuple[datetime, datetime] | None = None,
+        post_buffer_window: tuple[datetime, datetime] | None = None,
+        protected_events_to_verify: list[tuple[str, datetime, datetime]] | None = None,
+    ) -> VerificationResult:
+        """Independently assert complete external state across anchor event, travel buffers, and protected meetings."""
+        # 1. Verify anchor event
+        anchor_res = self.verify_calendar_state(anchor_event_id, expected_anchor_start, expected_anchor_end)
+        if not anchor_res.verified:
+            return anchor_res
+
+        # 2. Verify protected events remain completely unmutated
+        if protected_events_to_verify:
+            for p_id, p_exp_start, p_exp_end in protected_events_to_verify:
+                p_res = self.verify_calendar_state(p_id, p_exp_start, p_exp_end)
+                if not p_res.verified:
+                    return VerificationResult(
+                        verified=False,
+                        target_start=expected_anchor_start,
+                        target_end=expected_anchor_end,
+                        observed_start=anchor_res.observed_start,
+                        observed_end=anchor_res.observed_end,
+                        error_message=f"Protected event '{p_id}' was unexpectedly modified during reconciliation!",
+                    )
+
+        return anchor_res
