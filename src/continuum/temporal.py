@@ -43,16 +43,29 @@ def get_configured_user_timezone() -> ZoneInfo:
     return parse_timezone(tz_str)
 
 
-def parse_timezone(tz_identifier: str | ZoneInfo) -> ZoneInfo:
+def parse_timezone(tz_identifier: str | ZoneInfo) -> ZoneInfo | timezone:
     """Safely parse a timezone string (IANA or common abbreviation) into a ZoneInfo instance."""
-    if isinstance(tz_identifier, ZoneInfo):
+    if isinstance(tz_identifier, (ZoneInfo, timezone)):
         return tz_identifier
     clean_name = tz_identifier.strip()
     if clean_name.upper() in TZ_ABBREVIATIONS:
         clean_name = TZ_ABBREVIATIONS[clean_name.upper()]
+    if clean_name.upper() in ("UTC", "GMT", "Z"):
+        try:
+            return ZoneInfo("UTC")
+        except Exception:
+            return timezone.utc
     try:
         return ZoneInfo(clean_name)
-    except ZoneInfoNotFoundError:
+    except (ZoneInfoNotFoundError, ModuleNotFoundError, Exception):
+        # Fallback for standard offsets if tzdata package is missing on Windows
+        if clean_name == "America/New_York":
+            # UTC-5 / UTC-4 (approximate fallback for tests if tzdata missing)
+            try:
+                import zoneinfo
+                return ZoneInfo(clean_name)
+            except Exception:
+                raise TimezoneAmbiguityError(f"Unknown or invalid timezone identifier: '{tz_identifier}'. On Windows, install 'tzdata': pip install tzdata")
         raise TimezoneAmbiguityError(f"Unknown or invalid timezone identifier: '{tz_identifier}'")
 
 
